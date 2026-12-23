@@ -7,7 +7,7 @@ use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, time::In
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::{LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{Accessibility::*, HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -36,6 +36,11 @@ struct App {
     #[allow(dead_code)]
     tray_icon: HICON,
     fetch_dlg: HWND,
+    card: HWND,
+    /// When the mouse came to rest on the pet.
+    hover: Option<Instant>,
+    /// What the card says now, to repaint only when that changes.
+    carded: Option<(String, u32)>,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -89,6 +94,15 @@ pub fn run(name: &str) {
         };
         RegisterClassW(&dlg_class);
 
+        let card_class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(card_wndproc),
+            hInstance: inst,
+            lpszClassName: w!("tagalong_card"),
+            ..zeroed()
+        };
+        RegisterClassW(&card_class);
+
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.lpszClassName, w!("tagalong"), WS_POPUP,
@@ -97,6 +111,16 @@ pub fn run(name: &str) {
         if hwnd.is_null() {
             return alert("Could not create the pet's window.");
         }
+        // Clicks pass through the card, and it closes together with the pet that owns it.
+        let card = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            card_class.lpszClassName, w!(""), WS_POPUP,
+            0, 0, 1, 1, hwnd, null_mut(), inst, null(),
+        );
+        SetLayeredWindowAttributes(card, 0, 255, LWA_ALPHA);
+        // Windows 10 has no rounded corners and ignores this.
+        let round = DWMWCP_ROUND;
+        DwmSetWindowAttribute(card, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const round).cast(), size_of_val(&round) as u32);
 
         let scale = scale(hwnd);
         let (name, pet) = match sprite::load(name, scale) {
@@ -128,6 +152,9 @@ pub fn run(name: &str) {
             hidden: true,
             tray_icon: icon,
             fetch_dlg: null_mut(),
+            card,
+            hover: None,
+            carded: None,
         };
         app.make_canvas();
         APP.set(Some(app));
@@ -173,6 +200,7 @@ impl App {
             let dt = self.last_tick.elapsed().as_millis() as u32;
             self.last_tick = Instant::now();
             if self.hidden {
+                self.hide_card();
                 SetTimer(self.hwnd, 1, 1000, None);
                 return;
             }
@@ -180,7 +208,47 @@ impl App {
             let event = self.brain.step(dt, screen - self.pet.w as f32, floor);
             self.handle_event(event);
             self.paint();
-            SetTimer(self.hwnd, 1, self.brain.wait(&self.pet, floor), None);
+            self.update_card();
+            let wait = self.brain.wait(&self.pet, floor);
+            SetTimer(self.hwnd, 1, if self.hover.is_some() { wait.min(100) } else { wait }, None);
+        }
+    }
+
+    /// Checked against the pet's whole box, because the mouse "leaves" whenever a frame is see-through under it.
+    unsafe fn update_card(&mut self) {
+        let Some(since) = self.hover else { return };
+        let (x, top) = (self.brain.x as i32, self.brain.y as i32 - self.pet.h as i32);
+        let (w, floor) = (self.pet.w as i32, self.ground.1 as i32);
+        unsafe {
+            let mut at: POINT = zeroed();
+            GetCursorPos(&mut at);
+            if at.x < x || at.x >= x + w || at.y < top || at.y >= floor {
+                return self.hide_card();
+            }
+            self.brain.stay();
+            if since.elapsed().as_millis() < CARD_DELAY {
+                return;
+            }
+            let dpi = GetDpiForWindow(self.hwnd) as i32;
+            let (cw, ch) = card_size(&self.name, dpi);
+            // Sit just above the head; the box is taller to fit every emote.
+            let idle = &self.pet.anims[2].frames[0].0;
+            let head = idle.px.iter().position(|p| *p != 0).unwrap_or(0) / idle.w;
+            let cx = (x + w / 2 - cw / 2).clamp(0, (self.ground.0 as i32 - cw).max(0));
+            let cy = (top + head as i32 - ch - 8 * dpi / 96).max(0);
+            SetWindowPos(self.card, null_mut(), cx, cy, cw, ch, SWP_NOACTIVATE | SWP_NOZORDER);
+            let now = Some((self.name.clone(), self.brain.xp));
+            if self.carded != now {
+                self.carded = now;
+                InvalidateRect(self.card, null(), FALSE);
+            }
+            ShowWindow(self.card, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn hide_card(&mut self) {
+        if self.hover.take().is_some() {
+            unsafe { ShowWindow(self.card, SW_HIDE) };
         }
     }
 
@@ -253,13 +321,15 @@ impl App {
                 self.brain.save();
                 // Fetch the evolved form if not installed yet.
                 let _ = crate::fetch::fetch(into);
+                let old = self.name.clone();
                 if sprite::names().iter().any(|n| n == into) {
-                    let old = self.name.clone();
-                    let _ = self.change_pet(into);
+                    state::carry_xp(self.brain.xp, into);
+                }
+                if self.change_pet(into).is_ok() {
                     sprite::save(into);
                     balloon(self.hwnd, &format!("{old} evolved into {into}! (Lv.{level})"));
                 } else {
-                    balloon(self.hwnd, &format!("{} grew to Lv.{level}!", self.name));
+                    balloon(self.hwnd, &format!("{old} grew to Lv.{level}!"));
                 }
             }
         }
@@ -274,6 +344,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER if wp == 1 => tick(),
             WM_LBUTTONDOWN => { with_app(|a| { let e = a.brain.poke(); a.handle_event(e); }); tick(); }
             WM_RBUTTONUP => tray_menu(hwnd),
+            WM_MOUSEMOVE => {
+                let new = with_app(|a| {
+                    let new = a.hover.is_none();
+                    a.hover.get_or_insert_with(Instant::now);
+                    new
+                });
+                if new == Some(true) { tick(); }
+            }
+            // Shutting down or signing out never sends WM_DESTROY.
+            WM_ENDSESSION if wp != 0 => { with_app(|a| a.brain.save()); }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
                 with_app(|a| { a.ground = ground(); a.change_pet(&a.name.clone()) });
                 tick();
@@ -352,7 +432,7 @@ fn pokeball_icon() -> HICON {
 
 unsafe fn tray_menu(hwnd: HWND) {
     let names = sprite::names();
-    let current = with_app(|a| a.name.clone()).unwrap_or_default();
+    let current = with_app(|a| { a.hide_card(); a.name.clone() }).unwrap_or_default();
     unsafe {
         let root = CreatePopupMenu();
         let split = names.len() > 8;
@@ -399,6 +479,78 @@ unsafe fn tray_menu(hwnd: HWND) {
             }
         }
     }
+}
+
+// ── Hover card ──────────────────────────────────────────────────────
+
+/// Long enough that a mouse passing over the pet on its way to the taskbar shows nothing.
+const CARD_DELAY: u128 = 300;
+
+fn card_size(name: &str, dpi: i32) -> (i32, i32) {
+    (250 * dpi / 96, if state::evolution(name).is_some() { 94 } else { 72 } * dpi / 96)
+}
+
+unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg != WM_PAINT {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let mut ps = zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        with_app(|a| draw_card(dc, GetDpiForWindow(hwnd) as i32, &a.name, a.brain.xp, accent(&a.pet)));
+        EndPaint(hwnd, &ps);
+        0
+    }
+}
+
+unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, xp: u32, accent: u32) {
+    let s = |n: i32| n * dpi / 96;
+    let (w, h) = card_size(name, dpi);
+    let (pad, right) = (s(14), w - s(14));
+    let (got, need) = state::progress(xp);
+    let fill = |l, t, r, b, color| unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, &RECT { left: l, top: t, right: r, bottom: b }, brush);
+        DeleteObject(brush);
+    };
+    let write = |text: &str, top: i32, size: i32, weight: u32, color, align| unsafe {
+        let font = CreateFontW(
+            -s(size), 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w!("Segoe UI"),
+        );
+        let old = SelectObject(dc, font);
+        SetTextColor(dc, color);
+        let mut r = RECT { left: pad, top: s(top), right, bottom: s(top + size * 3 / 2) };
+        DrawTextW(dc, wide(text).as_ptr(), -1, &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    };
+    const TEXT: u32 = 0xf5f2f0;
+    const DIM: u32 = 0xb8b0a8;
+    unsafe { SetBkMode(dc, TRANSPARENT as i32) };
+    fill(0, 0, w, h, 0x2a2420);
+    write(name, 9, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
+    write(&format!("Lv. {}", state::level(xp)), 9, 16, FW_SEMIBOLD, accent, DT_RIGHT);
+    fill(pad, s(39), right, s(45), 0x4a423c);
+    fill(pad, s(39), pad + (right - pad) * got as i32 / need as i32, s(45), accent);
+    write(&format!("{got} / {need} XP"), 49, 12, FW_NORMAL, DIM, DT_LEFT);
+    if let Some((into, at)) = state::evolution(name) {
+        let when = if state::level(xp) >= at { "at the next level".to_owned() } else { format!("at Lv. {at}") };
+        write(&format!("Evolves into {into} {when}"), 68, 12, FW_NORMAL, TEXT, DT_LEFT);
+    }
+}
+
+/// The pet's most common vivid colour as a COLORREF, bright enough to read on the dark card.
+fn accent(pet: &Pet) -> u32 {
+    let mut seen = std::collections::HashMap::<[u32; 3], u32>::new();
+    for p in &pet.anims[2].frames[0].0.px {
+        let c = [p >> 16 & 255, p >> 8 & 255, p & 255];
+        *seen.entry(c).or_default() += c.iter().max().unwrap() - c.iter().min().unwrap();
+    }
+    let c = seen.into_iter().max_by_key(|(c, score)| (*score, *c)).map_or([255; 3], |(c, _)| c);
+    let top = (*c.iter().max().unwrap()).max(1);
+    // Scale up to full brightness, then mix in some white so dark blues stay readable.
+    let [r, g, b] = c.map(|v| (v * 255 / top * 3 + 255) / 4);
+    b << 16 | g << 8 | r
 }
 
 // ── Fetch dialog ────────────────────────────────────────────────────
@@ -632,3 +784,32 @@ fn balloon(hwnd: HWND, text: &str) {
 
 fn loword(v: usize) -> u16 { v as u16 }
 fn hiword(v: usize) -> u16 { (v >> 16) as u16 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_bar_shows_progress_to_the_next_level() {
+        // Level 6 at 55 / 110 XP: the bar is half full.
+        let (name, xp, color) = ("Charmander", 305, 0x3070f0);
+        let (w, h) = card_size(name, 96);
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..zeroed()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            SelectObject(dc, bitmap);
+            draw_card(dc, 96, name, xp, color);
+            GdiFlush();
+            let row = std::slice::from_raw_parts(bits.cast::<u32>().add((w * 42) as usize), w as usize);
+            let filled = row.iter().filter(|p| **p & 0xffffff == 0xf07030).count() as i32;
+            assert_eq!(filled, (w - 28) / 2);
+            DeleteDC(dc);
+            DeleteObject(bitmap);
+        }
+    }
+}

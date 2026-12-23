@@ -18,18 +18,24 @@ pub fn level(xp: u32) -> u16 {
     ((xp / 10) as f64).sqrt() as u16 + 1
 }
 
-/// If this Pokémon evolves at this level, returns the evolved name (title-cased, matching folder names).
-pub fn evolution(name: &str, lvl: u16) -> Option<&'static str> {
-    EVOLUTIONS.iter().find(|(from, _, at)| *at == lvl && eq_ci(from, name)).map(|(_, to, _)| *to)
+/// XP earned since the current level began, and how much that level takes in total.
+pub fn progress(xp: u32) -> (u32, u32) {
+    let done = level(xp) as u32 - 1;
+    (xp - done * done * 10, (2 * done + 1) * 10)
 }
 
-fn eq_ci(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.chars().zip(b.chars()).all(|(x, y)| x.eq_ignore_ascii_case(&y))
+/// What this Pokémon evolves into, and the level it needs. Names match pet folder names.
+pub fn evolution(name: &str) -> Option<(&'static str, u16)> {
+    EVOLUTIONS.iter().find(|(from, ..)| *from == name).map(|(_, to, at)| (*to, *at))
 }
 
-// (from, to, level) — level-based evolutions for all 9 generations.
-// Non-level evolutions (stones, trade, friendship) are mapped to sensible levels
-// so every Pokémon can eventually evolve in the desktop pet.
+/// The evolved form keeps the XP, unless it already had more of its own.
+pub fn carry_xp(xp: u32, into: &str) {
+    save_xp(into, xp.max(load_xp(into)));
+}
+
+// (from, to, level). Stone and trade evolutions get a made-up level.
+// shortcut: not every evolution is listed, so `None` does not prove a final form; add rows as needed.
 const EVOLUTIONS: &[(&str, &str, u16)] = &[
     // Gen 1
     ("Bulbasaur", "Ivysaur", 16),
@@ -49,9 +55,9 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Ekans", "Arbok", 22),
     ("Pikachu", "Raichu", 25),
     ("Sandshrew", "Sandslash", 22),
-    ("Nidoran-F", "Nidorina", 16),
+    ("Nidoran-f", "Nidorina", 16),
     ("Nidorina", "Nidoqueen", 25),
-    ("Nidoran-M", "Nidorino", 16),
+    ("Nidoran-m", "Nidorino", 16),
     ("Nidorino", "Nidoking", 25),
     ("Zubat", "Golbat", 22),
     ("Oddish", "Gloom", 21),
@@ -226,7 +232,7 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Whirlipede", "Scolipede", 30),
     ("Sandile", "Krokorok", 29),
     ("Krokorok", "Krookodile", 40),
-    ("Darumaka", "Darmanitan", 35),
+    ("Darumaka", "Darmanitan-standard", 35),
     ("Scraggy", "Scrafty", 39),
     ("Yamask", "Cofagrigus", 34),
     ("Tirtouga", "Carracosta", 37),
@@ -270,11 +276,11 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Fletchinder", "Talonflame", 35),
     ("Scatterbug", "Spewpa", 9),
     ("Spewpa", "Vivillon", 12),
-    ("Litleo", "Pyroar", 35),
+    ("Litleo", "Pyroar-male", 35),
     ("Skiddo", "Gogoat", 32),
-    ("Espurr", "Meowstic", 25),
+    ("Espurr", "Meowstic-male", 25),
     ("Honedge", "Doublade", 35),
-    ("Doublade", "Aegislash", 45),
+    ("Doublade", "Aegislash-shield", 45),
     ("Inkay", "Malamar", 30),
     ("Binacle", "Barbaracle", 39),
     ("Skrelp", "Dragalge", 48),
@@ -326,7 +332,7 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Carkol", "Coalossal", 34),
     ("Silicobra", "Sandaconda", 36),
     ("Arrokuda", "Barraskewda", 26),
-    ("Toxel", "Toxtricity", 30),
+    ("Toxel", "Toxtricity-amped", 30),
     ("Sizzlipede", "Centiskorch", 28),
     ("Clobbopus", "Grapploct", 35),
     ("Hatenna", "Hattrem", 32),
@@ -344,12 +350,12 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Crocalor", "Skeledirge", 36),
     ("Quaxly", "Quaxwell", 16),
     ("Quaxwell", "Quaquaval", 36),
-    ("Lechonk", "Oinkologne", 18),
+    ("Lechonk", "Oinkologne-male", 18),
     ("Tarountula", "Spidops", 15),
     ("Nymble", "Lokix", 24),
     ("Pawmi", "Pawmo", 18),
     ("Pawmo", "Pawmot", 32),
-    ("Tandemaus", "Maushold", 25),
+    ("Tandemaus", "Maushold-family-of-four", 25),
     ("Fidough", "Dachsbun", 26),
     ("Smoliv", "Dolliv", 25),
     ("Dolliv", "Arboliva", 35),
@@ -373,3 +379,25 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Frigibax", "Arctibax", 35),
     ("Arctibax", "Baxcalibur", 54),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_evolution_names_a_pokemon_that_can_be_fetched() {
+        for (from, to, _) in EVOLUTIONS {
+            for name in [from, to] {
+                assert_eq!(crate::pokedex::lookup(name).map(|p| p.1).as_deref(), Some(*name));
+            }
+        }
+    }
+
+    #[test]
+    fn progress_restarts_at_each_level() {
+        assert_eq!((level(0), progress(0)), (1, (0, 10)));
+        assert_eq!((level(9), progress(9)), (1, (9, 10)));
+        assert_eq!((level(10), progress(10)), (2, (0, 30)));
+        assert_eq!((level(259), progress(259)), (6, (9, 110)));
+    }
+}

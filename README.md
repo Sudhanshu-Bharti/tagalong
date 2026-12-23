@@ -14,6 +14,7 @@ On first launch it fetches Pikachu automatically.
 | | Windows | macOS / Linux |
 |---|---|---|
 | Left-click | hop | hop |
+| See level, XP and next evolution | hover | no |
 | Choose a pet | tray icon menu | right-click for the next one |
 | Fetch new | tray icon → Fetch Pokémon… | `tagalong fetch <name>` |
 | Quit | tray icon menu | middle-click |

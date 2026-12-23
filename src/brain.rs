@@ -51,9 +51,6 @@ impl Brain {
         b
     }
 
-    #[allow(dead_code)]
-    pub fn level(&self) -> u16 { state::level(self.xp) }
-
     pub fn set_name(&mut self, name: &str) {
         state::save_xp(&self.name, self.xp);
         self.name = name.to_owned();
@@ -67,10 +64,11 @@ impl Brain {
         self.xp += amount;
         let new_level = state::level(self.xp);
         if new_level > old_level {
-            if let Some(into) = state::evolution(&self.name, new_level) {
-                return Event::Evolve { level: new_level, into };
-            }
-            return Event::LevelUp(new_level);
+            // Past the level counts too, so a failed download is retried at the next level.
+            return match state::evolution(&self.name) {
+                Some((into, at)) if new_level >= at => Event::Evolve { level: new_level, into },
+                _ => Event::LevelUp(new_level),
+            };
         }
         Event::None
     }
@@ -86,8 +84,8 @@ impl Brain {
         if self.pose_left == 0 {
             self.next_pose();
         }
-        // +1 XP every 10 seconds.
-        self.xp_timer += dt;
+        // +1 XP every 10 seconds, not counting time the computer was asleep.
+        self.xp_timer += dt.min(MAX_WAIT);
         let event = if self.xp_timer >= 10_000 {
             self.xp_timer -= 10_000;
             self.gain_xp(1)
@@ -136,6 +134,15 @@ impl Brain {
             self.vy = -90.0 * self.scale;
         }
         self.gain_xp(10)
+    }
+
+    /// Being looked at: stop walking, but let a sleeping pet sleep and an emote finish.
+    pub fn stay(&mut self) {
+        match self.pose {
+            Pose::WalkLeft | Pose::WalkRight => self.set(Pose::Idle, 1000),
+            Pose::Idle | Pose::Sleep => self.pose_left = self.pose_left.max(1000),
+            Pose::Emote => {}
+        }
     }
 
     fn anim<'a>(&self, pet: &'a Pet) -> &'a crate::sprite::Anim {
@@ -228,6 +235,29 @@ mod tests {
         assert_eq!(seen_core, [true; 4]);
         assert!(seen_emote, "emote was never used");
         assert!(ticks < 3600 * 20, "too many wake-ups: {ticks}");
+    }
+
+    #[test]
+    fn stays_put_while_looked_at() {
+        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, 1);
+        b.set(Pose::WalkRight, 9000);
+        b.stay();
+        let x = b.x;
+        for _ in 0..1000 {
+            b.stay();
+            b.step(100, 800.0, 1000.0);
+        }
+        assert_eq!((b.x, b.pose), (x, Pose::Idle));
+    }
+
+    #[test]
+    fn evolves_at_or_after_the_level() {
+        let mut b = Brain::new("Charmander", 1, 2.0, 800.0, 1000.0, 0);
+        b.xp = 15 * 15 * 10 - 1;
+        assert_eq!(b.gain_xp(1), Event::Evolve { level: 16, into: "Charmeleon" });
+        assert_eq!(b.gain_xp(1), Event::None);
+        b.xp = 16 * 16 * 10 - 1;
+        assert_eq!(b.gain_xp(1), Event::Evolve { level: 17, into: "Charmeleon" });
     }
 
     #[test]

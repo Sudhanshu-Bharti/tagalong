@@ -111,10 +111,16 @@ impl ApplicationHandler for App {
                     sprite::save(&self.name);
                     live.tick(el);
                 }
-                MouseButton::Middle => el.exit(),
+                MouseButton::Middle => {
+                    live.brain.save();
+                    el.exit();
+                }
                 _ => {}
             },
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                live.brain.save();
+                el.exit();
+            }
             _ => {}
         }
     }
@@ -127,8 +133,8 @@ impl Live {
         self.last_tick = Instant::now();
         let event = self.brain.step(dt, width - self.pet.w as f32, floor);
         match &event {
-            Event::LevelUp(lvl) => { self.brain.save(); eprintln!("{} grew to Lv.{lvl}!", "pet"); }
-            Event::Evolve { level, into } => { self.brain.save(); eprintln!("Evolving into {into} at Lv.{level}!"); }
+            // shortcut: evolving only happens on Windows; share its handle_event when this gets a menu.
+            Event::LevelUp(level) | Event::Evolve { level, .. } => { self.brain.save(); eprintln!("Grew to Lv.{level}!"); }
             Event::None => {}
         }
 
@@ -139,22 +145,13 @@ impl Live {
         let now = (pose_key, frame);
         if self.shown != Some(now) {
             let px = self.brain.frame_pixels(&self.pet);
-            match self.draw(px) {
+            match draw(&mut self.surface, self.pet.w, px) {
                 Ok(()) => self.shown = Some(now),
                 Err(e) => eprintln!("draw: {e}"),
             }
         }
         let wait = Duration::from_millis(self.brain.wait(&self.pet, floor).into());
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
-    }
-
-    fn draw(&mut self, px: &[u32]) -> Result<(), softbuffer::SoftBufferError> {
-        let mut buffer = self.surface.next_buffer()?;
-        for (x, y, out) in buffer.pixels_iter() {
-            let p = px.get(y as usize * self.pet.w + x as usize).copied().unwrap_or(0);
-            *out = Pixel { r: (p >> 16) as u8, g: (p >> 8) as u8, b: p as u8, a: (p >> 24) as u8 };
-        }
-        buffer.present()
     }
 
     /// Match the window and its surface to the current pet.
@@ -179,6 +176,8 @@ impl Live {
             match sprite::load(name, self.brain.scale as usize) {
                 Ok(pet) => {
                     self.pet = pet;
+                    self.brain.set_name(name);
+                    self.brain.set_emotes(self.pet.emotes.len());
                     self.fit();
                     return name.clone();
                 }
@@ -187,4 +186,13 @@ impl Live {
         }
         current.to_owned()
     }
+}
+
+fn draw(surface: &mut Surface<Rc<Window>, Rc<Window>>, w: usize, px: &[u32]) -> Result<(), softbuffer::SoftBufferError> {
+    let mut buffer = surface.next_buffer()?;
+    for (x, y, out) in buffer.pixels_iter() {
+        let p = px.get(y as usize * w + x as usize).copied().unwrap_or(0);
+        *out = Pixel { r: (p >> 16) as u8, g: (p >> 8) as u8, b: p as u8, a: (p >> 24) as u8 };
+    }
+    buffer.present()
 }
