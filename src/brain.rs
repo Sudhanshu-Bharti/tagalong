@@ -1,0 +1,159 @@
+//! What the pet is doing and where. No OS calls, so every platform behaves the same.
+
+use crate::sprite::Pet;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pose {
+    WalkLeft,
+    WalkRight,
+    Idle,
+    Sleep,
+}
+
+/// Longest nap between ticks; the platform uses each tick to notice full-screen apps.
+const MAX_WAIT: u32 = 1000;
+
+pub struct Brain {
+    pub x: f32,
+    /// Where the feet are.
+    pub y: f32,
+    vy: f32,
+    pub pose: Pose,
+    pose_left: u32,
+    anim_ms: u32,
+    /// Screen pixels per art pixel, so speeds look the same on every display.
+    pub scale: f32,
+    seed: u32,
+}
+
+impl Brain {
+    pub fn new(seed: u32, scale: f32, width: f32, floor: f32) -> Self {
+        let mut b = Brain {
+            x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0, scale, seed: seed | 1,
+        };
+        b.x = b.rand(0, width.max(1.0) as u32) as f32;
+        b
+    }
+
+    /// Advance by `dt` ms. `width` is how far right `x` may go.
+    pub fn step(&mut self, dt: u32, width: f32, floor: f32) {
+        self.anim_ms = self.anim_ms.wrapping_add(dt);
+        self.pose_left = self.pose_left.saturating_sub(dt);
+        if self.pose_left == 0 {
+            self.next_pose();
+        }
+
+        // After a long wait, move as if one normal tick passed instead of teleporting.
+        let s = dt.min(50) as f32 / 1000.0;
+        let walk = 15.0 * self.scale * s;
+        match self.pose {
+            Pose::WalkLeft => self.x -= walk,
+            Pose::WalkRight => self.x += walk,
+            _ => {}
+        }
+        if self.x <= 0.0 && self.pose == Pose::WalkLeft {
+            self.pose = Pose::WalkRight;
+        } else if self.x >= width && self.pose == Pose::WalkRight {
+            self.pose = Pose::WalkLeft;
+        }
+        self.x = self.x.clamp(0.0, width.max(0.0));
+
+        if self.y > floor {
+            // The taskbar slid up under the pet and lifts it.
+            self.y = (self.y - 400.0 * self.scale * s).max(floor);
+            self.vy = 0.0;
+        } else if self.airborne(floor) {
+            self.vy += 500.0 * self.scale * s;
+            self.y += self.vy * s;
+            if self.y >= floor {
+                (self.y, self.vy) = (floor, 0.0);
+            }
+        }
+    }
+
+    /// Clicked: wake up and hop.
+    pub fn poke(&mut self) {
+        self.set(Pose::Idle, 2500);
+        if self.vy == 0.0 {
+            self.vy = -90.0 * self.scale;
+        }
+    }
+
+    pub fn frame(&self, pet: &Pet) -> usize {
+        pet.anims[self.pose as usize].at(self.anim_ms).0
+    }
+
+    /// How long the platform can sleep before anything visible changes.
+    pub fn wait(&self, pet: &Pet, floor: f32) -> u32 {
+        if self.y != floor || self.airborne(floor) {
+            return 16;
+        }
+        match self.pose {
+            Pose::WalkLeft | Pose::WalkRight => 33,
+            _ => pet.anims[self.pose as usize].at(self.anim_ms).1.min(self.pose_left).clamp(16, MAX_WAIT),
+        }
+    }
+
+    fn airborne(&self, floor: f32) -> bool {
+        self.y < floor || self.vy != 0.0
+    }
+
+    fn next_pose(&mut self) {
+        let (pose, ms) = match (self.pose, self.rand(0, 8)) {
+            (Pose::Idle, 0 | 1) => (Pose::Sleep, self.rand(20_000, 60_000)),
+            (Pose::Idle, n) => (if n % 2 == 0 { Pose::WalkLeft } else { Pose::WalkRight }, self.rand(4_000, 14_000)),
+            _ => (Pose::Idle, self.rand(4_000, 12_000)),
+        };
+        self.set(pose, ms);
+    }
+
+    fn set(&mut self, pose: Pose, ms: u32) {
+        (self.pose, self.pose_left, self.anim_ms) = (pose, ms, 0);
+    }
+
+    /// xorshift32: good enough to look unplanned.
+    fn rand(&mut self, lo: u32, hi: u32) -> u32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        lo + self.seed % (hi - lo)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_hour_of_roaming_stays_on_screen_and_uses_every_pose() {
+        let pet = crate::sprite::test_pet();
+        let mut b = Brain::new(42, 2.0, 800.0, 1000.0);
+        let (mut ms, mut ticks, mut seen) = (0, 0, [false; 4]);
+        while ms < 3_600_000 {
+            let wait = b.wait(&pet, 1000.0);
+            assert!((16..=MAX_WAIT).contains(&wait));
+            b.step(wait, 800.0, 1000.0);
+            assert!((0.0..=800.0).contains(&b.x) && b.y == 1000.0);
+            seen[b.pose as usize] = true;
+            ms += wait;
+            ticks += 1;
+        }
+        assert_eq!(seen, [true; 4]);
+        assert!(ticks < 3600 * 20, "too many wake-ups: {ticks}");
+    }
+
+    #[test]
+    fn follows_the_taskbar_and_lands_after_a_hop() {
+        let mut b = Brain::new(1, 2.0, 800.0, 1078.0);
+        let settle = |b: &mut Brain, floor: f32| (0..200).for_each(|_| b.step(16, 800.0, floor));
+        settle(&mut b, 1020.0);
+        assert_eq!(b.y, 1020.0);
+        settle(&mut b, 1078.0);
+        assert_eq!(b.y, 1078.0);
+        b.poke();
+        b.step(16, 800.0, 1078.0);
+        assert!(b.y < 1078.0);
+        settle(&mut b, 1078.0);
+        assert_eq!((b.y, b.vy), (1078.0, 0.0));
+    }
+}

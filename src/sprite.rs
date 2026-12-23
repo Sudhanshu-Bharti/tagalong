@@ -1,0 +1,303 @@
+//! Turns built-in art or a sprite pack folder into ready-to-show frames.
+//!
+//! A pack is a folder in `~/.tagalong/pets` holding `AnimData.xml` and one `<Name>-Anim.png` sheet
+//! per animation: frames run across, facing directions run down.
+
+use std::{fs, io::BufReader, path::{Path, PathBuf}};
+
+/// Premultiplied 0xAARRGGBB pixels.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Frame {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+}
+
+impl Frame {
+    pub fn new(w: usize, h: usize) -> Self {
+        Frame { w, h, px: vec![0; w * h] }
+    }
+
+    fn mirrored(&self) -> Self {
+        let mut f = self.clone();
+        f.px.chunks_mut(f.w).for_each(|row| row.reverse());
+        f
+    }
+}
+
+/// Frames with how long each one shows, in milliseconds.
+#[derive(Clone)]
+pub struct Anim {
+    pub frames: Vec<(Frame, u32)>,
+}
+
+impl Anim {
+    /// The frame showing `ms` into the loop, and the time until the next one.
+    pub fn at(&self, ms: u32) -> (usize, u32) {
+        let mut left = ms % self.frames.iter().map(|f| f.1).sum::<u32>();
+        for (i, (_, len)) in self.frames.iter().enumerate() {
+            if left < *len {
+                return (i, len - left);
+            }
+            left -= len;
+        }
+        unreachable!("left is below the total length")
+    }
+}
+
+pub struct RawPet {
+    /// `None` mirrors `walk_right`.
+    pub walk_left: Option<Anim>,
+    pub walk_right: Anim,
+    pub idle: Anim,
+    pub sleep: Anim,
+}
+
+/// Every frame has the same size, with the feet on the bottom row.
+pub struct Pet {
+    pub w: usize,
+    pub h: usize,
+    /// Indexed by `brain::Pose`.
+    pub anims: [Anim; 4],
+}
+
+impl RawPet {
+    pub fn finish(self, scale: usize) -> Pet {
+        let left = self.walk_left.unwrap_or_else(|| Anim {
+            frames: self.walk_right.frames.iter().map(|(f, ms)| (f.mirrored(), *ms)).collect(),
+        });
+        let mut anims = [left, self.walk_right, self.idle, self.sleep];
+
+        // Trim padding, but keep each frame's centre column so poses do not jump sideways.
+        let boxes = anims.each_ref().map(bounds);
+        let half = boxes.iter().map(|b| b.half).max().unwrap().max(1);
+        let h = boxes.iter().map(|b| b.bottom - b.top).max().unwrap().max(1);
+        for (anim, b) in anims.iter_mut().zip(&boxes) {
+            for (f, _) in &mut anim.frames {
+                let mut out = Frame::new(half * 2 * scale, h * scale);
+                for (i, px) in out.px.iter_mut().enumerate() {
+                    let (x, y) = (i % out.w / scale, i / out.w / scale);
+                    let sx = (x + f.w / 2).checked_sub(half);
+                    let sy = (y + b.bottom).checked_sub(h);
+                    if let (Some(sx), Some(sy)) = (sx, sy)
+                        && sx < f.w
+                    {
+                        *px = f.px[sy * f.w + sx];
+                    }
+                }
+                *f = out;
+            }
+        }
+        Pet { w: half * 2 * scale, h: h * scale, anims }
+    }
+}
+
+struct Bounds {
+    half: usize,
+    top: usize,
+    bottom: usize,
+}
+
+fn bounds(anim: &Anim) -> Bounds {
+    let mut b = Bounds { half: 0, top: usize::MAX, bottom: 0 };
+    for (f, _) in &anim.frames {
+        for (i, _) in f.px.iter().enumerate().filter(|(_, p)| **p != 0) {
+            let (x, y, c) = (i % f.w, i / f.w, f.w / 2);
+            b.half = b.half.max(if x >= c { x - c + 1 } else { c - x });
+            b.top = b.top.min(y);
+            b.bottom = b.bottom.max(y + 1);
+        }
+    }
+    b.top = b.top.min(b.bottom);
+    b
+}
+
+fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join(".tagalong")
+}
+
+pub fn packs_dir() -> PathBuf {
+    home().join("pets")
+}
+
+pub fn saved() -> Option<String> {
+    Some(fs::read_to_string(home().join("current")).ok()?.trim().to_owned())
+}
+
+pub fn save(name: &str) {
+    // Losing the choice only means the default pet next time.
+    let _ = fs::create_dir_all(packs_dir());
+    let _ = fs::write(home().join("current"), name);
+}
+
+pub fn names() -> Vec<String> {
+    let mut packs: Vec<String> = fs::read_dir(packs_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("AnimData.xml").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    packs.sort_by_key(|n| n.to_lowercase());
+    packs
+}
+
+pub fn load(name: &str, scale: usize) -> Result<Pet, String> {
+    if !names().iter().any(|n| n == name) {
+        return Err(format!("There is no pet called \"{name}\"."));
+    }
+    load_pack(&packs_dir().join(name)).map(|p| p.finish(scale)).map_err(|e| format!("{name}: {e}"))
+}
+
+/// A tiny synthetic pet for tests that need a Pet without network or disk packs.
+#[cfg(test)]
+pub fn test_pet() -> Pet {
+    let frame = |c: u32| Frame { w: 4, h: 4, px: vec![c; 16] };
+    let anim = |c| Anim { frames: vec![(frame(c), 200), (frame(c), 200)] };
+    Pet { w: 4, h: 4, anims: [anim(0xff0000ff), anim(0xff00ff00), anim(0xffff0000), anim(0xff808080)] }
+}
+
+fn load_pack(dir: &Path) -> Result<RawPet, String> {
+    let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
+    let (walk_left, walk_right) = {
+        let rows = load_anim(dir, &doc, "Walk")?;
+        // Eight rows go counter-clockwise from "towards the viewer": 2 is right, 6 is left.
+        if rows.len() == 8 { (Some(rows[6].clone()), rows[2].clone()) } else { (None, rows[0].clone()) }
+    };
+    let first = |name| load_anim(dir, &doc, name).map(|mut rows| rows.swap_remove(0));
+    let idle = first("Idle")
+        .unwrap_or_else(|_| Anim { frames: vec![(walk_right.frames[0].0.clone(), 1000)] });
+    let sleep = first("Sleep").unwrap_or_else(|_| idle.clone());
+    Ok(RawPet { walk_left, walk_right, idle, sleep })
+}
+
+/// One `Anim` per facing direction.
+fn load_anim(dir: &Path, doc: &roxmltree::Document, name: &str) -> Result<Vec<Anim>, String> {
+    let find = |name: &str| {
+        doc.descendants()
+            .find(|n| n.has_tag_name("Anim") && text(*n, "Name") == Some(name))
+            .ok_or(format!("no {name} animation"))
+    };
+    let mut node = find(name)?;
+    if let Some(source) = text(node, "CopyOf") {
+        node = find(source)?;
+    }
+    let sheet_name = text(node, "Name").unwrap_or(name);
+    if sheet_name.contains(['/', '\\', ':']) {
+        return Err(format!("bad animation name {sheet_name}"));
+    }
+    let size = |tag| {
+        text(node, tag)
+            .and_then(|t| t.parse::<usize>().ok())
+            .filter(|n| (1..=512).contains(n))
+            .ok_or(format!("{name}: bad {tag}"))
+    };
+    let (w, h) = (size("FrameWidth")?, size("FrameHeight")?);
+    let ms: Vec<u32> = node
+        .descendants()
+        .filter(|n| n.has_tag_name("Duration"))
+        .filter_map(|n| n.text()?.trim().parse::<u32>().ok())
+        .map(|ticks| ticks.clamp(1, 3600) * 1000 / 60)
+        .collect();
+
+    let sheet = read_png(&dir.join(format!("{sheet_name}-Anim.png")))?;
+    if ms.is_empty() || sheet.w < w * ms.len() || sheet.h < h {
+        return Err(format!("{name}: the sheet is smaller than AnimData.xml says"));
+    }
+    let cut = |row: usize, col: usize| Frame {
+        w,
+        h,
+        px: (0..h).flat_map(|y| &sheet.px[(row * h + y) * sheet.w + col * w..][..w]).copied().collect(),
+    };
+    Ok((0..sheet.h / h)
+        .map(|row| Anim { frames: ms.iter().enumerate().map(|(col, ms)| (cut(row, col), *ms)).collect() })
+        .collect())
+}
+
+fn text<'a>(n: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
+    n.children().find(|c| c.has_tag_name(tag))?.text().map(str::trim)
+}
+
+fn read_png(path: &Path) -> Result<Frame, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.file_name().unwrap_or_default().display());
+    let mut dec = png::Decoder::new(BufReader::new(fs::File::open(path).map_err(|e| err(&e))?));
+    dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut r = dec.read_info().map_err(|e| err(&e))?;
+    let mut buf = vec![0; r.output_buffer_size().filter(|n| *n <= 64 << 20).ok_or(err(&"too large"))?];
+    let info = r.next_frame(&mut buf).map_err(|e| err(&e))?;
+    let px = buf[..info.buffer_size()]
+        .chunks(info.color_type.samples())
+        .map(|p| {
+            let (r, g, b, a) = if let [r, g, b, a] = *p { (r, g, b, a) } else { (p[0], p[0], p[0], p[1]) };
+            let mul = |c: u8| c as u32 * a as u32 / 255;
+            (a as u32) << 24 | mul(r) << 16 | mul(g) << 8 | mul(b)
+        })
+        .collect();
+    Ok(Frame { w: info.width as usize, h: info.height as usize, px })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An 8-direction walk where each row is one flat colour, plus an Idle that copies it.
+    fn pack(name: &str, xml: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tagalong-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("AnimData.xml"), xml).unwrap();
+        let mut enc = png::Encoder::new(fs::File::create(dir.join("Walk-Anim.png")).unwrap(), 8, 32);
+        enc.set_color(png::ColorType::Rgba);
+        let data: Vec<u8> = (0..8 * 32).flat_map(|i| [(i / 8 / 4) as u8, 0, 0, 255]).collect();
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+        dir
+    }
+
+    const XML: &str = "<AnimData><Anims>
+        <Anim><Name>Walk</Name><FrameWidth>4</FrameWidth><FrameHeight>4</FrameHeight>
+          <Durations><Duration>6</Duration><Duration>12</Duration></Durations></Anim>
+        <Anim><Name>Idle</Name><CopyOf>Walk</CopyOf></Anim></Anims></AnimData>";
+
+    #[test]
+    fn pack_uses_the_right_rows_and_follows_copies() {
+        let dir = pack("ok", XML);
+        let raw = load_pack(&dir).unwrap();
+        assert_eq!(raw.walk_right.frames[0].0.px[0], 0xff02_0000);
+        assert_eq!(raw.walk_left.as_ref().unwrap().frames[0].0.px[0], 0xff06_0000);
+        assert_eq!(raw.idle.frames[0].0.px[0], 0xff00_0000);
+        assert_eq!(raw.walk_right.at(150), (1, 150));
+        let pet = raw.finish(3);
+        assert_eq!((pet.w, pet.h), (12, 12));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broken_packs_are_errors_not_panics() {
+        for (i, xml) in [
+            "nope",
+            "<AnimData/>",
+            &XML.replace("<FrameWidth>4", "<FrameWidth>0"),
+            &XML.replace("<FrameWidth>4", "<FrameWidth>400"),
+            &XML.replace("Duration>", "D>"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = pack(&format!("bad{i}"), xml);
+            assert!(load_pack(&dir).is_err(), "case {i}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+        assert!(load("../..", 1).is_err());
+    }
+
+    #[test]
+    fn finish_trims_padding_and_puts_feet_on_the_bottom_row() {
+        let dir = pack("trim", XML);
+        let pet = load_pack(&dir).unwrap().finish(2);
+        for a in &pet.anims {
+            assert!(a.frames.iter().any(|(f, _)| f.px[(pet.h - 1) * pet.w..].iter().any(|p| *p != 0)));
+            assert!(a.frames.iter().all(|(f, _)| (f.w, f.h) == (pet.w, pet.h)));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
