@@ -183,18 +183,19 @@ impl App {
     }
 
     unsafe fn paint(&mut self) {
-        let (pose, frame) = (self.brain.pose as usize, self.brain.frame(&self.pet));
+        let frame = self.brain.frame(&self.pet);
+        let pose_key = if self.brain.pose == crate::brain::Pose::Emote { 4 + self.brain.emote_idx() } else { self.brain.pose as usize };
         let (x, y) = (self.brain.x as i32, self.brain.y as i32 - self.pet.h as i32);
-        let new = Some(((pose, frame), x, y));
+        let new = Some(((pose_key, frame), x, y));
         if self.shown == new {
             return;
         }
         let pos = POINT { x, y };
         unsafe {
-            if self.shown.is_some_and(|s| s.0 == (pose, frame)) {
+            if self.shown.is_some_and(|s| s.0 == (pose_key, frame)) {
                 UpdateLayeredWindow(self.hwnd, null_mut(), &pos, null(), null_mut(), null(), 0, null(), 0);
             } else {
-                let px = &self.pet.anims[pose].frames[frame].0.px;
+                let px = self.brain.frame_pixels(&self.pet);
                 self.bits.copy_from_nonoverlapping(px.as_ptr(), px.len());
                 let size = SIZE { cx: self.pet.w as i32, cy: self.pet.h as i32 };
                 let blend = BLENDFUNCTION {
@@ -233,6 +234,7 @@ impl App {
         self.pet = sprite::load(name, scale)?;
         self.name = name.to_owned();
         self.brain.scale = scale as f32;
+        self.brain.set_emotes(self.pet.emotes.len());
         unsafe { self.make_canvas() };
         Ok(())
     }

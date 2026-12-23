@@ -129,19 +129,21 @@ impl Live {
 
         let (x, y) = (left + self.brain.x, self.brain.y - self.pet.h as f32);
         self.window.set_outer_position(PhysicalPosition::new(x as i32, y as i32));
-        let now = (self.brain.pose as usize, self.brain.frame(&self.pet));
+        let frame = self.brain.frame(&self.pet);
+        let pose_key = if self.brain.pose == crate::brain::Pose::Emote { 4 + self.brain.emote_idx() } else { self.brain.pose as usize };
+        let now = (pose_key, frame);
         if self.shown != Some(now) {
-            match self.draw(now) {
+            let px = self.brain.frame_pixels(&self.pet);
+            match self.draw(px) {
                 Ok(()) => self.shown = Some(now),
-                Err(e) => eprintln!("draw: {e}"), // tried again next tick
+                Err(e) => eprintln!("draw: {e}"),
             }
         }
         let wait = Duration::from_millis(self.brain.wait(&self.pet, floor).into());
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
     }
 
-    fn draw(&mut self, (pose, frame): (usize, usize)) -> Result<(), softbuffer::SoftBufferError> {
-        let px = &self.pet.anims[pose].frames[frame].0.px;
+    fn draw(&mut self, px: &[u32]) -> Result<(), softbuffer::SoftBufferError> {
         let mut buffer = self.surface.next_buffer()?;
         for (x, y, out) in buffer.pixels_iter() {
             let p = px.get(y as usize * self.pet.w + x as usize).copied().unwrap_or(0);

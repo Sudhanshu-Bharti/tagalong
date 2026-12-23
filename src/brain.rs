@@ -101,6 +101,20 @@ impl Brain {
         self.anim(pet).at(self.anim_ms).0
     }
 
+    pub fn emote_idx(&self) -> usize { self.emote_idx }
+
+    pub fn set_emotes(&mut self, n: usize) {
+        self.n_emotes = n;
+        if self.pose == Pose::Emote && n == 0 {
+            self.set(Pose::Idle, 2000);
+        }
+    }
+
+    pub fn frame_pixels<'a>(&self, pet: &'a Pet) -> &'a [u32] {
+        let a = self.anim(pet);
+        &a.frames[a.at(self.anim_ms).0].0.px
+    }
+
     /// How long the platform can sleep before anything visible changes.
     pub fn wait(&self, pet: &Pet, floor: f32) -> u32 {
         if self.y != floor || self.airborne(floor) {
