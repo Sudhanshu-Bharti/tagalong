@@ -91,6 +91,12 @@ impl RawPet {
                 }
                 *f = out;
             }
+            // Holding a picture as one long frame saves waking up to redraw the same thing.
+            anim.frames.dedup_by(|next, held| {
+                let same = next.0 == held.0;
+                if same { held.1 += next.1; }
+                same
+            });
         }
         let mut iter = all.into_iter();
         let anims = [iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap()];
@@ -171,6 +177,40 @@ pub fn test_pet() -> Pet {
 /// Animations played now and then, and when clicked.
 pub const EMOTES: &[&str] = &["Attack", "Charge", "Shoot", "Strike", "Swing", "Double", "Rotate", "Hop", "Hurt", "Faint"];
 
+/// Pictures in the Pokédex are this many art pixels wide and high.
+pub const THUMB: usize = 40;
+
+/// The pet standing still, shrunk if needed to fit a Pokédex tile, with the feet at the bottom.
+pub fn thumb(dir: &Path) -> Result<Frame, String> {
+    let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
+    let rows = load_anim(dir, &doc, "Idle").or_else(|_| load_anim(dir, &doc, "Walk"))?;
+    let f = &rows[0].frames[0].0;
+    let solid = || f.px.iter().enumerate().filter(|(_, p)| **p != 0).map(|(i, _)| (i % f.w, i / f.w));
+    let (Some(left), Some(right)) = (solid().map(|p| p.0).min(), solid().map(|p| p.0).max()) else {
+        return Err("the first frame is empty".into());
+    };
+    let (top, bottom) = (solid().map(|p| p.1).min().unwrap(), solid().map(|p| p.1).max().unwrap());
+    let (w, h) = (right - left + 1, bottom - top + 1);
+    let full = w.max(h).max(THUMB);
+    let (tw, th) = ((w * THUMB / full).max(1), (h * THUMB / full).max(1));
+    let mut out = Frame::new(THUMB, THUMB);
+    for y in 0..th {
+        for x in 0..tw {
+            let at = (THUMB - th + y) * THUMB + (THUMB - tw) / 2 + x;
+            out.px[at] = f.px[(top + y * h / th) * f.w + left + x * w / tw];
+        }
+    }
+    Ok(out)
+}
+
+/// The shape of every Pokémon by Pokédex number, starting at 1, in rows of 32. White is the Pokémon;
+/// an empty tile means SpriteCollab has no sprite yet. Made by `make_silhouettes` below.
+pub const SILHOUETTES_ACROSS: usize = 32;
+pub fn silhouettes() -> Frame {
+    decode_png(std::io::Cursor::new(include_bytes!("silhouettes.png"))).expect("built in")
+}
+
 fn load_pack(dir: &Path) -> Result<RawPet, String> {
     let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
@@ -239,7 +279,12 @@ fn text<'a>(n: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
 
 fn read_png(path: &Path) -> Result<Frame, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.file_name().unwrap_or_default().display());
-    let mut dec = png::Decoder::new(BufReader::new(fs::File::open(path).map_err(|e| err(&e))?));
+    decode_png(BufReader::new(fs::File::open(path).map_err(|e| err(&e))?)).map_err(|e| err(&e))
+}
+
+fn decode_png(data: impl std::io::BufRead + std::io::Seek) -> Result<Frame, String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let mut dec = png::Decoder::new(data);
     dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut r = dec.read_info().map_err(|e| err(&e))?;
     let mut buf = vec![0; r.output_buffer_size().filter(|n| *n <= 64 << 20).ok_or(err(&"too large"))?];
@@ -258,6 +303,40 @@ fn read_png(path: &Path) -> Result<Frame, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run with a SpriteCollab checkout after it gains new Pokémon:
+    /// `SPRITES=<checkout>/sprite cargo test make_silhouettes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn make_silhouettes() {
+        let sprites = PathBuf::from(std::env::var("SPRITES").unwrap());
+        let count = crate::pokedex::search("").len();
+        let (w, h) = (SILHOUETTES_ACROSS * THUMB, count.div_ceil(SILHOUETTES_ACROSS) * THUMB);
+        let mut bits = vec![0u8; w / 8 * h];
+        for id in 1..=count {
+            let art = match thumb(&sprites.join(format!("{id:04}"))) {
+                Ok(art) => art,
+                Err(e) => { println!("{id}: {e}"); continue; }
+            };
+            for (i, _) in art.px.iter().enumerate().filter(|(_, p)| *p >> 24 >= 128) {
+                let x = (id - 1) % SILHOUETTES_ACROSS * THUMB + i % THUMB;
+                let y = (id - 1) / SILHOUETTES_ACROSS * THUMB + i / THUMB;
+                bits[y * (w / 8) + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        let mut enc = png::Encoder::new(fs::File::create("src/silhouettes.png").unwrap(), w as u32, h as u32);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::One);
+        enc.set_compression(png::Compression::High);
+        enc.write_header().unwrap().write_image_data(&bits).unwrap();
+    }
+
+    #[test]
+    fn silhouettes_cover_the_whole_pokedex() {
+        let (all, count) = (silhouettes(), crate::pokedex::search("").len());
+        assert_eq!((all.w, all.h), (SILHOUETTES_ACROSS * THUMB, count.div_ceil(SILHOUETTES_ACROSS) * THUMB));
+        assert!(all.px.iter().any(|p| *p == 0xffff_ffff) && all.px.iter().any(|p| *p == 0xff00_0000));
+    }
 
     /// An 8-direction walk where each row is one flat colour, plus an Idle that copies it.
     fn pack(name: &str, xml: &str) -> PathBuf {
@@ -315,6 +394,8 @@ mod tests {
         for a in &pet.anims {
             assert!(a.frames.iter().any(|(f, _)| f.px[(pet.h - 1) * pet.w..].iter().any(|p| *p != 0)));
             assert!(a.frames.iter().all(|(f, _)| (f.w, f.h) == (pet.w, pet.h)));
+            // Both frames look the same, so they become one: 6 + 12 ticks.
+            assert_eq!((a.frames.len(), a.frames[0].1), (1, 300));
         }
         fs::remove_dir_all(dir).unwrap();
     }

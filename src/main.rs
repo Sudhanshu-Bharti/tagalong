@@ -3,6 +3,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod brain;
+#[cfg(windows)]
+mod dex;
 mod fetch;
 mod pokedex;
 mod sprite;

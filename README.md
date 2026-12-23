@@ -17,14 +17,19 @@ On first launch it fetches Pikachu automatically.
 | See level, XP and next evolution | hover | no |
 | Pick up and drop | drag | no |
 | Evolve at the right level | yes | no |
-| Choose pets | tray icon menu, up to 6 at once | right-click for the next one |
+| Choose pets | Pokédex or tray icon menu, up to 6 at once | right-click for the next one |
 | Send a pet home | right-click it | no |
-| Fetch new | tray icon → Fetch Pokémon… | `tagalong fetch <name>` |
+| Fetch new | tray icon → Pokédex…, then click one | `tagalong fetch <name>` |
 | Start with the computer | tray icon menu | no |
 | Quit | tray icon menu | middle-click |
 | System tray icon | yes (Pokéball) | no |
 | Walks on the taskbar | yes | no, on the screen edge |
-| Hides for full-screen apps | yes | no |
+| Hides for full-screen apps and when locked | yes, and earns no XP meanwhile | no |
+
+## Pokédex (Windows)
+
+Tray icon → Pokédex… shows every Pokémon: yours in colour with their level, the rest as silhouettes.
+Click one to fetch it, bring it out or send it home. Type to search.
 
 ## Levels
 
@@ -41,7 +46,8 @@ tagalong list                # show installed pets
 ```
 
 Sprites come from [SpriteCollab](https://github.com/PMDCollab/SpriteCollab) (CC BY-NC 4.0).
-Downloaded on demand, not bundled. About 50 of the 1025 Pokémon have no sprites there yet.
+Sprites are downloaded on demand. Only the Pokédex silhouettes, made from them, are bundled
+(`src/silhouettes.png`, same licence). About 40 of the 1025 Pokémon have no sprites there yet.
 
 ## Adding custom pets
 
@@ -66,4 +72,5 @@ either eight rows (row 3 faces right, row 7 faces left) or one row that faces ri
 - `pokedex.rs`: all 1025 Pokémon names for search/fetch
 - `fetch.rs`: downloads from SpriteCollab
 - `state.rs`: XP, levels, shinies and evolutions
+- `dex.rs`: the Pokédex window on Windows
 - `win.rs`: native Windows window; `other.rs`: macOS and Linux via winit

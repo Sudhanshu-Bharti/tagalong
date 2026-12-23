@@ -2,7 +2,7 @@
 //! The compositor blends the pets, clicks on their transparent pixels fall through,
 //! and they never take focus. Between ticks the thread is asleep.
 
-use crate::{brain::{Brain, Event, Pose}, sprite::{self, Frame, Pet}, state};
+use crate::{brain::{Brain, Event, Pose}, sprite::{self, Frame, Pet}, dex, state};
 use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::Mutex, time::Instant};
 use windows_sys::{
     Win32::{
@@ -17,21 +17,18 @@ use windows_sys::{
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn SetFocus(hwnd: HWND) -> HWND;
-    fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
     fn SetCapture(hwnd: HWND) -> HWND;
     fn ReleaseCapture() -> i32;
 }
 
-struct App {
+pub struct App {
     host: HWND,
     party: Vec<Walker>,
     last_check: Option<Instant>,
     ground: (f32, f32),
     hidden: bool,
-    fetch_dlg: HWND,
-    /// Being downloaded, and whether the fetch dialog asked for it.
-    downloads: Vec<(String, bool)>,
+    /// Being downloaded, and whether the Pokédex asked for it.
+    pub downloads: Vec<(String, bool)>,
     card: HWND,
     /// The pet under the mouse, and since when.
     hover: Option<(HWND, Instant)>,
@@ -77,21 +74,19 @@ static DONE: Mutex<Vec<(String, Result<String, String>)>> = Mutex::new(Vec::new(
 const FALLBACK: &str = "Pikachu";
 const MENU_FOLDER: usize = 1;
 const MENU_QUIT: usize = 2;
-const MENU_FETCH: usize = 3;
+const MENU_DEX: usize = 3;
 const MENU_HOME: usize = 4;
 const MENU_STARTUP: usize = 5;
 const MENU_PETS: usize = 100;
 
+/// Pet windows have this much spare width in pixels. Sliding the picture inside the window costs
+/// half as much as moving the window. It must stay narrower than any pet, so that most of the
+/// window is always on the pet's own screen.
+const SLACK: i32 = 32;
+
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_FETCHED: u32 = WM_USER + 2;
 const TRAY_UID: u32 = 1;
-
-// Fetch-dialog child control IDs.
-const IDC_EDIT: u16 = 200;
-const IDC_FETCH: u16 = 201;
-const IDC_STATUS: u16 = 202;
-const IDC_LIST: u16 = 203;
-const TIMER_CLOSE_DLG: usize = 99;
 
 pub fn run(names: &[String]) {
     unsafe {
@@ -110,21 +105,19 @@ pub fn run(names: &[String]) {
         );
 
         let inst = GetModuleHandleW(null());
-        let register = |name, proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, cursor, background, style| {
+        let register = |name, proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, cursor, style| {
             RegisterClassW(&WNDCLASSW {
                 style,
                 lpfnWndProc: Some(proc),
                 hInstance: inst,
                 hCursor: LoadCursorW(null_mut(), cursor),
-                hbrBackground: background,
                 lpszClassName: name,
                 ..zeroed()
             });
         };
-        register(w!("tagalong_host"), host_wndproc, IDC_ARROW, null_mut(), 0);
-        register(w!("tagalong"), wndproc, IDC_HAND, null_mut(), 0);
-        register(w!("tagalong_fetch"), fetch_wndproc, IDC_ARROW, (COLOR_BTNFACE + 1) as _, 0);
-        register(w!("tagalong_card"), card_wndproc, IDC_ARROW, null_mut(), CS_HREDRAW | CS_VREDRAW);
+        register(w!("tagalong_host"), host_wndproc, IDC_ARROW, 0);
+        register(w!("tagalong"), wndproc, IDC_HAND, 0);
+        register(w!("tagalong_card"), card_wndproc, IDC_ARROW, CS_HREDRAW | CS_VREDRAW);
 
         // Never shown. It owns the other windows, so they all close together.
         let host = CreateWindowExW(
@@ -151,7 +144,6 @@ pub fn run(names: &[String]) {
             last_check: None,
             ground: ground(),
             hidden: true,
-            fetch_dlg: null_mut(),
             downloads: Vec::new(),
             card,
             hover: None,
@@ -167,15 +159,14 @@ pub fn run(names: &[String]) {
         }
         APP.set(Some(app));
 
-        add_tray(host, pokeball_icon());
+        add_tray(host);
         watch_taskbar();
 
         let mut msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            // Let the fetch dialog handle Tab/Enter when it is open. Look it up first: the
-            // dialog's own handlers need the app, so it must not be borrowed while they run.
-            let dlg = with_app(|a| a.fetch_dlg).unwrap_or(null_mut());
-            if dlg.is_null() || IsDialogMessageW(dlg, &msg) == 0 {
+            // Tab, Enter and Esc in the Pokédex.
+            let dex = dex::window();
+            if dex.is_null() || IsDialogMessageW(dex, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -183,7 +174,7 @@ pub fn run(names: &[String]) {
     }
 }
 
-fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
@@ -203,7 +194,7 @@ impl App {
             if self.last_check.is_none_or(|t| t.elapsed().as_millis() >= 900) {
                 self.last_check = Some(Instant::now());
                 self.ground = ground();
-                let busy = full_screen_app();
+                let busy = out_of_sight();
                 if busy != self.hidden {
                     self.hidden = busy;
                     for w in &self.party {
@@ -291,11 +282,16 @@ impl App {
         self.party.iter().any(|w| w.name == name || w.evolving.as_ref().is_some_and(|e| e.into == name))
     }
 
-    fn save_party(&self) {
-        sprite::save(&self.party.iter().map(|w| w.name.clone()).collect::<Vec<_>>());
+    pub fn names_out(&self) -> Vec<String> {
+        self.party.iter().map(|w| w.name.clone()).collect()
     }
 
-    fn save_xp(&self) {
+    fn save_party(&self) {
+        sprite::save(&self.names_out());
+        dex::refresh();
+    }
+
+    pub fn save_xp(&self) {
         self.party.iter().for_each(|w| w.brain.save());
     }
 
@@ -390,7 +386,7 @@ impl App {
         true
     }
 
-    fn download(&mut self, name: &str, shiny: Option<bool>, asked: bool) {
+    pub fn download(&mut self, name: &str, shiny: Option<bool>, asked: bool) {
         if let Some(d) = self.downloads.iter_mut().find(|d| d.0 == name) {
             d.1 |= asked;
             return;
@@ -404,7 +400,7 @@ impl App {
         });
     }
 
-    /// Returns what to tell the fetch dialog, if it asked for this one.
+    /// Returns what to tell the Pokédex, if it asked for this one.
     fn fetched(&mut self, name: &str, result: Result<String, String>) -> Option<Result<String, String>> {
         let at = self.downloads.iter().position(|d| d.0 == name)?;
         let (_, asked) = self.downloads.remove(at);
@@ -424,7 +420,19 @@ impl App {
         asked.then(|| result.and_then(|name| self.join(&name)))
     }
 
-    /// A pet picked in the fetch dialog.
+    /// Bring a pet out, or send it home. Either way, returns what happened.
+    pub fn toggle(&mut self, name: &str) -> Result<String, String> {
+        if !self.is_out(name) {
+            return self.join(name);
+        }
+        if self.party.len() == 1 {
+            return Err(format!("{name} is the only one out, so it stays."));
+        }
+        self.send_home(name);
+        self.save_party();
+        Ok(format!("{name} went home."))
+    }
+
     fn join(&mut self, name: &str) -> Result<String, String> {
         self.add(name)?;
         self.save_party();
@@ -466,9 +474,10 @@ impl Walker {
         }
     }
 
-    /// Top left of the pet's box on screen.
+    /// Top left of the pet's box on screen. It walks in whole art pixels.
     fn corner(&self) -> (i32, i32) {
-        (self.brain.x as i32, self.brain.y as i32 - self.pet.h as i32)
+        let scale = self.brain.scale;
+        (((self.brain.x / scale).floor() * scale) as i32, self.brain.y as i32 - self.pet.h as i32)
     }
 
     fn centre(&self) -> f32 {
@@ -500,7 +509,7 @@ impl Walker {
         if let Some(e) = &self.evolving {
             let f = evolve_frame(self.still(), &e.pet.anims[Pose::Idle as usize].frames[0].0, e.since.elapsed().as_millis() as u32);
             let (x, y) = (self.centre() as i32 - f.w as i32 / 2, self.brain.y as i32 - f.h as i32);
-            unsafe { self.show(&f.px, f.w, f.h, x, y) };
+            unsafe { self.show(&f.px, f.w, f.h, x, y, true) };
             return;
         }
         let frame = self.brain.frame(&self.pet);
@@ -510,33 +519,34 @@ impl Walker {
         if self.shown == new {
             return;
         }
-        unsafe {
-            if self.shown.is_some_and(|s| s.0 == (pose_key, frame)) {
-                UpdateLayeredWindow(self.hwnd, null_mut(), &POINT { x, y }, null(), null_mut(), null(), 0, null(), 0);
-            } else {
-                self.show(self.brain.frame_pixels(&self.pet), self.pet.w, self.pet.h, x, y);
-            }
-        }
+        let moved = self.shown.is_none_or(|s| (s.1.div_euclid(SLACK), s.2) != (x.div_euclid(SLACK), y));
+        unsafe { self.show(self.brain.frame_pixels(&self.pet), self.pet.w, self.pet.h, x, y, moved) };
         self.shown = new;
     }
 
     /// `px` must be the size the canvas was made for.
-    unsafe fn show(&self, px: &[u32], w: usize, h: usize, x: i32, y: i32) {
+    unsafe fn show(&self, px: &[u32], w: usize, h: usize, x: i32, y: i32, moved: bool) {
         unsafe {
-            self.bits.copy_from_nonoverlapping(px.as_ptr(), px.len());
-            let size = SIZE { cx: w as i32, cy: h as i32 };
+            let shift = x.rem_euclid(SLACK);
+            let size = SIZE { cx: w as i32 + SLACK, cy: h as i32 };
+            let bits = std::slice::from_raw_parts_mut(self.bits, size.cx as usize * h);
+            for (to, from) in bits.chunks_exact_mut(size.cx as usize).zip(px.chunks_exact(w)) {
+                to.fill(0);
+                to[shift as usize..][..w].copy_from_slice(from);
+            }
+            let at = POINT { x: x - shift, y };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8,
             };
             UpdateLayeredWindow(
-                self.hwnd, null_mut(), &POINT { x, y }, &size, self.dc, &POINT { x: 0, y: 0 }, 0, &blend, ULW_ALPHA,
+                self.hwnd, null_mut(), if moved { &at } else { null() }, &size, self.dc, &POINT { x: 0, y: 0 }, 0, &blend, ULW_ALPHA,
             );
         }
     }
 
     unsafe fn make_canvas(&mut self, w: usize, h: usize) {
         unsafe {
-            let (bitmap, bits) = canvas(self.dc, w as i32, h as i32);
+            let (bitmap, bits) = canvas(self.dc, w as i32 + SLACK, h as i32);
             DeleteObject(self.bitmap);
             (self.bitmap, self.bits, self.shown) = (bitmap, bits, None);
         }
@@ -563,7 +573,7 @@ impl Walker {
 }
 
 /// A top-down 32-bit bitmap, selected into `dc`.
-unsafe fn canvas(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
+pub unsafe fn canvas(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
     unsafe {
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader = BITMAPINFOHEADER {
@@ -628,7 +638,10 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let done = std::mem::take(&mut *DONE.lock().unwrap());
                 for (name, result) in done {
                     if let Some(Some(answer)) = with_app(|a| a.fetched(&name, result)) {
-                        tell_dialog(answer);
+                        let (Ok(text) | Err(text)) = answer;
+                        if !dex::tell(&text) {
+                            balloon(hwnd, &text);
+                        }
                     }
                 }
             }
@@ -639,6 +652,11 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 with_app(|a| a.save_xp());
                 remove_tray(hwnd);
                 PostQuitMessage(0);
+            }
+            // Explorer restarted, or started after us, and its new taskbar knows nothing about us.
+            _ if msg == RegisterWindowMessageW(w!("TaskbarCreated")) => {
+                add_tray(hwnd);
+                watch_taskbar();
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -691,7 +709,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 // ── Tray icon ───────────────────────────────────────────────────────
 
-unsafe fn add_tray(hwnd: HWND, icon: HICON) {
+unsafe fn add_tray(hwnd: HWND) {
     unsafe {
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -699,11 +717,12 @@ unsafe fn add_tray(hwnd: HWND, icon: HICON) {
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = icon;
+        nid.hIcon = pokeball_icon();
         for (i, c) in "tagalong".encode_utf16().enumerate() {
             nid.szTip[i] = c;
         }
         Shell_NotifyIconW(NIM_ADD, &nid);
+        DestroyIcon(nid.hIcon); // Windows keeps its own copy.
     }
 }
 
@@ -718,7 +737,7 @@ unsafe fn remove_tray(hwnd: HWND) {
 }
 
 /// 16×16 Pokéball icon for the system tray.
-fn pokeball_icon() -> HICON {
+pub fn pokeball_icon() -> HICON {
     let s: usize = 16;
     let mut xor = vec![0u8; s * s * 4]; // BGRA
     for y in 0..s {
@@ -749,11 +768,11 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
         a.hide_card();
         a.save_xp();
         let clicked = a.party.iter().find(|w| w.hwnd == clicked).map(|w| w.name.clone());
-        (a.party.iter().map(|w| w.name.clone()).collect::<Vec<_>>(), clicked)
+        (a.names_out(), clicked)
     }).unwrap_or_default();
     unsafe {
         let root = CreatePopupMenu();
-        let add_pet = |menu, i: usize| {
+        let add_pet = |i: usize| {
             let name = &names[i];
             let mut flags = MF_STRING;
             if out.contains(name) {
@@ -765,31 +784,17 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
             }
             let star = if state::is_shiny(name) { "\u{2605} " } else { "" };
             let label = format!("{star}{} Lv. {}", name.replace('&', "&&"), state::level(state::load_xp(name)));
-            AppendMenuW(menu, flags, MENU_PETS + i, wide(&label).as_ptr());
+            AppendMenuW(root, flags, MENU_PETS + i, wide(&label).as_ptr());
         };
         if let Some(name) = clicked.as_ref().filter(|_| out.len() > 1) {
             AppendMenuW(root, MF_STRING, MENU_HOME, wide(&format!("Send {} home", name.replace('&', "&&"))).as_ptr());
             AppendMenuW(root, MF_SEPARATOR, 0, null());
         }
-        if names.len() > 8 {
-            // Who is out stays in view; everyone is under their letter.
-            (0..names.len()).filter(|i| out.contains(&names[*i])).for_each(|i| add_pet(root, i));
-            AppendMenuW(root, MF_SEPARATOR, 0, null());
-            let mut group = (String::new(), null_mut());
-            for (i, name) in names.iter().enumerate() {
-                let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
-                if group.0 != letter {
-                    group = (letter, CreatePopupMenu());
-                    AppendMenuW(root, MF_POPUP, group.1 as usize, wide(&group.0).as_ptr());
-                }
-                add_pet(group.1, i);
-            }
-        } else {
-            (0..names.len()).for_each(|i| add_pet(root, i));
-        }
+        // A long list belongs in the Pokédex; keep just the ones that are out.
+        (0..names.len()).filter(|i| names.len() <= 8 || out.contains(&names[*i])).for_each(add_pet);
         let startup = starts_with_windows(RUN_KEY);
         AppendMenuW(root, MF_SEPARATOR, 0, null());
-        AppendMenuW(root, MF_STRING, MENU_FETCH, w!("Fetch Pok\u{00E9}mon\u{2026}"));
+        AppendMenuW(root, MF_STRING, MENU_DEX, w!("Pok\u{00E9}dex\u{2026}"));
         AppendMenuW(root, MF_STRING, MENU_FOLDER, w!("Open pets folder"));
         AppendMenuW(root, MF_STRING | if startup { MF_CHECKED } else { 0 }, MENU_STARTUP, w!("Start with Windows"));
         AppendMenuW(root, MF_SEPARATOR, 0, null());
@@ -802,7 +807,7 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
 
         match picked {
             0 => {}
-            MENU_FETCH => show_fetch_dialog(host),
+            MENU_DEX => dex::show(host),
             MENU_FOLDER => {
                 let dir = sprite::packs_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -820,14 +825,8 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
     }
 }
 
-/// Bring a pet out, or send it home.
 fn toggle(name: &str) {
-    let result = with_app(|a| {
-        let result = if a.is_out(name) { a.send_home(name); Ok(()) } else { a.add(name) };
-        a.save_party();
-        result
-    });
-    if let Some(Err(e)) = result {
+    if let Some(Err(e)) = with_app(|a| a.toggle(name)) {
         alert(&e);
     }
 }
@@ -891,30 +890,15 @@ unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, shiny: bool, xp: u32, accent:
     let (w, h) = card_size(name, dpi);
     let (pad, right) = (s(14), w - s(14));
     let (got, need) = state::progress(xp);
-    let fill = |l, t, r, b, color| unsafe {
-        let brush = CreateSolidBrush(color);
-        FillRect(dc, &RECT { left: l, top: t, right: r, bottom: b }, brush);
-        DeleteObject(brush);
+    let fill = |left, top, right, bottom, color| unsafe { fill(dc, RECT { left, top, right, bottom }, color) };
+    let write = |text: &str, right, top: i32, size: i32, weight, color, align| unsafe {
+        write(dc, text, RECT { left: pad, top: s(top), right, bottom: s(top + size * 3 / 2) }, s(size), weight, color, align)
     };
-    let write = |text: &str, right: i32, top: i32, size: i32, weight: u32, color, align| unsafe {
-        let font = CreateFontW(
-            -s(size), 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w!("Segoe UI"),
-        );
-        let old = SelectObject(dc, font);
-        SetTextColor(dc, color);
-        let mut r = RECT { left: pad, top: s(top), right, bottom: s(top + size * 3 / 2) };
-        DrawTextW(dc, wide(text).as_ptr(), -1, &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(dc, old);
-        DeleteObject(font);
-    };
-    const TEXT: u32 = 0xf5f2f0;
-    const DIM: u32 = 0xb8b0a8;
-    unsafe { SetBkMode(dc, TRANSPARENT as i32) };
-    fill(0, 0, w, h, 0x2a2420);
+    fill(0, 0, w, h, BACK);
     let star = if shiny { "\u{2605} " } else { "" };
     write(&format!("{star}{name}"), right - s(62), 9, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
     write(&format!("Lv. {}", state::level(xp)), right, 9, 16, FW_SEMIBOLD, accent, DT_RIGHT);
-    fill(pad, s(39), right, s(45), 0x4a423c);
+    fill(pad, s(39), right, s(45), PANEL);
     fill(pad, s(39), pad + (right - pad) * got as i32 / need as i32, s(45), accent);
     write(&format!("{got} / {need} XP"), right, 49, 12, FW_NORMAL, DIM, DT_LEFT);
     if let Some((into, at)) = state::evolution(name) {
@@ -935,176 +919,6 @@ fn accent(pet: &Pet) -> u32 {
     // Scale up to full brightness, then mix in some white so dark blues stay readable.
     let [r, g, b] = c.map(|v| (v * 255 / top * 3 + 255) / 4);
     b << 16 | g << 8 | r
-}
-
-// ── Fetch dialog ────────────────────────────────────────────────────
-
-const LBS_NOTIFY: u32 = 0x0001;
-const LB_RESETCONTENT: u32 = 0x0184;
-const LB_ADDSTRING: u32 = 0x0180;
-const LB_GETCURSEL: u32 = 0x0188;
-const LB_GETTEXT: u32 = 0x0189;
-const LB_SETCURSEL: u32 = 0x0186;
-const LBN_DBLCLK: u16 = 2;
-const EN_CHANGE: u16 = 0x0300;
-
-unsafe fn show_fetch_dialog(owner: HWND) {
-    let already = with_app(|a| a.fetch_dlg).unwrap_or(null_mut());
-    if !already.is_null() {
-        unsafe { SetForegroundWindow(already); }
-        return;
-    }
-
-    unsafe {
-        let inst = GetModuleHandleW(null());
-        let (dw, dh) = (380, 420);
-        let sx = GetSystemMetrics(SM_CXSCREEN);
-        let sy = GetSystemMetrics(SM_CYSCREEN);
-        let dlg = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("tagalong_fetch"), w!("Fetch Pok\u{00E9}mon"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            sx - dw - 12, sy - dh - 60, dw, dh,
-            owner, null_mut(), inst, null(),
-        );
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        let child = |cls, text, style: u32, x, y, w, h, id| {
-            let c = CreateWindowExW(
-                0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                x, y, w, h, dlg, id as _, inst, null(),
-            );
-            SendMessageW(c, WM_SETFONT, font as _, 1);
-            c
-        };
-        child(w!("STATIC"), w!("Search:"), 0, 12, 14, 50, 20, 0);
-        child(w!("EDIT"), w!(""), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-              65, 11, 220, 24, IDC_EDIT as _);
-        child(w!("BUTTON"), w!("Fetch"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-              293, 10, 60, 26, IDC_FETCH as _);
-        child(w!("LISTBOX"), w!(""),
-              WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY,
-              12, 44, 341, 310, IDC_LIST as _);
-        child(w!("STATIC"), w!("Type to search all 1025 Pok\u{00E9}mon."), 0,
-              12, 360, 341, 20, IDC_STATUS as _);
-
-        populate_list(dlg, "");
-        SetFocus(GetDlgItem(dlg, IDC_EDIT as i32));
-        with_app(|a| a.fetch_dlg = dlg);
-    }
-}
-
-unsafe fn populate_list(dlg: HWND, query: &str) {
-    unsafe {
-        let list = GetDlgItem(dlg, IDC_LIST as i32);
-        let status = GetDlgItem(dlg, IDC_STATUS as i32);
-        SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        let installed = sprite::names();
-        let results = crate::pokedex::search(query);
-        let count = results.len();
-        for (id, name) in &results {
-            let mark = if installed.iter().any(|n| n == name) { "\u{2713} " } else { "" };
-            let label = wide(&format!("{mark}#{id:04}  {name}"));
-            SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as _);
-        }
-        if !results.is_empty() {
-            SendMessageW(list, LB_SETCURSEL, 0, 0);
-        }
-        let msg = if query.is_empty() {
-            format!("{count} Pok\u{00e9}mon \u{00b7} \u{2713} = installed \u{00b7} double-click to fetch")
-        } else {
-            format!("{count} match{} for \"{query}\"", if count == 1 { "" } else { "es" })
-        };
-        SetWindowTextW(status, wide(&msg).as_ptr());
-    }
-}
-
-unsafe extern "system" fn fetch_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_COMMAND if loword(wp) == IDC_FETCH && hiword(wp) == BN_CLICKED as u16 => {
-                do_fetch(hwnd);
-            }
-            WM_COMMAND if loword(wp) == IDC_EDIT && hiword(wp) == EN_CHANGE => {
-                let edit = GetDlgItem(hwnd, IDC_EDIT as i32);
-                let mut buf = [0u16; 128];
-                let len = GetWindowTextW(edit, buf.as_mut_ptr(), 128);
-                let q = String::from_utf16_lossy(&buf[..len as usize]);
-                populate_list(hwnd, q.trim());
-            }
-            WM_COMMAND if loword(wp) == IDC_LIST && hiword(wp) == LBN_DBLCLK => {
-                do_fetch(hwnd);
-            }
-            WM_TIMER if wp == TIMER_CLOSE_DLG => {
-                KillTimer(hwnd, TIMER_CLOSE_DLG);
-                DestroyWindow(hwnd);
-            }
-            WM_CLOSE | WM_DESTROY => {
-                with_app(|a| a.fetch_dlg = null_mut());
-                if msg == WM_CLOSE { DestroyWindow(hwnd); }
-            }
-            _ => return DefWindowProcW(hwnd, msg, wp, lp),
-        }
-        0
-    }
-}
-
-unsafe fn do_fetch(hwnd: HWND) {
-    unsafe {
-        let edit = GetDlgItem(hwnd, IDC_EDIT as i32);
-        let list = GetDlgItem(hwnd, IDC_LIST as i32);
-        let status = GetDlgItem(hwnd, IDC_STATUS as i32);
-        let btn = GetDlgItem(hwnd, IDC_FETCH as i32);
-
-        // Prefer the selected list item; fall back to the edit text.
-        let query = {
-            let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
-            if sel >= 0 {
-                let mut buf = [0u16; 256];
-                SendMessageW(list, LB_GETTEXT, sel as _, buf.as_mut_ptr() as _);
-                let s = String::from_utf16_lossy(&buf);
-                // Strip "✓ #0025  " or "#0025  " prefix → just the name.
-                let s = s.trim_matches('\0');
-                s.split("  ").last().unwrap_or("").trim().to_owned()
-            } else {
-                let mut buf = [0u16; 128];
-                let len = GetWindowTextW(edit, buf.as_mut_ptr(), 128);
-                String::from_utf16_lossy(&buf[..len as usize]).trim().to_owned()
-            }
-        };
-        if query.is_empty() { return; }
-        let Some((_, name)) = crate::pokedex::lookup(&query) else {
-            return tell_dialog(Err(format!("No Pok\u{00e9}mon is called \"{query}\".")));
-        };
-        if sprite::names().contains(&name) {
-            if let Some(answer) = with_app(|a| a.join(&name)) {
-                tell_dialog(answer);
-            }
-            return;
-        }
-        SetWindowTextW(status, wide(&format!("Downloading {name}\u{2026}")).as_ptr());
-        EnableWindow(btn, FALSE);
-        EnableWindow(edit, FALSE);
-        EnableWindow(list, FALSE);
-        with_app(|a| a.download(&name, None, true));
-    }
-}
-
-/// Show how a fetch went. If the dialog was closed meanwhile, say it from the tray.
-fn tell_dialog(answer: Result<String, String>) {
-    let Some((dlg, host)) = with_app(|a| (a.fetch_dlg, a.host)) else { return };
-    let (Ok(text) | Err(text)) = &answer;
-    unsafe {
-        if dlg.is_null() {
-            return balloon(host, text);
-        }
-        SetWindowTextW(GetDlgItem(dlg, IDC_STATUS as i32), wide(text).as_ptr());
-        if answer.is_ok() {
-            SetTimer(dlg, TIMER_CLOSE_DLG, 1500, None);
-        }
-        for id in [IDC_FETCH, IDC_EDIT, IDC_LIST] {
-            EnableWindow(GetDlgItem(dlg, id as i32), TRUE);
-        }
-    }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -1146,17 +960,19 @@ unsafe extern "system" fn taskbar_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, ob
     }
 }
 
-unsafe fn full_screen_app() -> bool {
+/// Nobody can see the pets right now.
+unsafe fn out_of_sight() -> bool {
     let mut state = 0;
     unsafe { SHQueryUserNotificationState(&mut state) };
-    matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    // Not present: locked, or showing a screen saver.
+    matches!(state, QUNS_NOT_PRESENT | QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
 }
 
 unsafe fn scale(hwnd: HWND) -> usize {
     (unsafe { GetDpiForWindow(hwnd) } as usize * 2 / 96).max(1)
 }
 
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 fn alert(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("tagalong"), MB_OK | MB_ICONWARNING) };
@@ -1180,8 +996,39 @@ fn balloon(hwnd: HWND, text: &str) {
     }
 }
 
-fn loword(v: usize) -> u16 { v as u16 }
-fn hiword(v: usize) -> u16 { (v >> 16) as u16 }
+// Colours are 0xBBGGRR.
+pub const BACK: u32 = 0x2a2420;
+pub const PANEL: u32 = 0x4a423c;
+pub const TEXT: u32 = 0xf5f2f0;
+pub const DIM: u32 = 0xb8b0a8;
+pub const ACCENT: u32 = 0x50c8ff;
+
+pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+    }
+}
+
+pub unsafe fn new_font(size: i32, weight: u32) -> HFONT {
+    unsafe {
+        CreateFontW(-size, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w!("Segoe UI"))
+    }
+}
+
+/// One line of text, centred from top to bottom and cut off with dots if it is too long.
+pub unsafe fn write(dc: HDC, text: &str, mut r: RECT, size: i32, weight: u32, color: u32, align: DRAW_TEXT_FORMAT) {
+    unsafe {
+        let font = new_font(size, weight);
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, color);
+        DrawTextW(dc, wide(text).as_ptr(), -1, &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+}
 
 #[cfg(test)]
 mod tests {

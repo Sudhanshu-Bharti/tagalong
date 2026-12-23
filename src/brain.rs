@@ -21,6 +21,9 @@ pub enum Event {
 /// Longest nap between ticks; the platform uses each tick to notice full-screen apps.
 const MAX_WAIT: u32 = 1000;
 
+/// Walking speed in art pixels per second.
+const WALK: f32 = 15.0;
+
 pub struct Brain {
     pub x: f32,
     /// Where the feet are.
@@ -97,8 +100,8 @@ impl Brain {
         };
 
         // After a long wait, move as if one normal tick passed instead of teleporting.
-        let s = dt.min(50) as f32 / 1000.0;
-        let walk = 15.0 * self.scale * s;
+        let s = dt.min(100) as f32 / 1000.0;
+        let walk = WALK * self.scale * s;
         match self.pose {
             Pose::WalkLeft => self.x -= walk,
             Pose::WalkRight => self.x += walk,
@@ -208,7 +211,12 @@ impl Brain {
             return 16;
         }
         match self.pose {
-            Pose::WalkLeft | Pose::WalkRight => 33,
+            // Until it reaches the next art pixel; waking any sooner would show nothing new.
+            Pose::WalkLeft | Pose::WalkRight => {
+                let at = (self.x / self.scale).fract();
+                let left = if self.pose == Pose::WalkRight { 1.0 - at } else { at };
+                ((left / WALK * 1000.0) as u32 + 1).max(16)
+            }
             _ => self.anim(pet).at(self.anim_ms).1.min(self.pose_left).clamp(16, MAX_WAIT),
         }
     }
@@ -264,7 +272,25 @@ mod tests {
         }
         assert_eq!(seen_core, [true; 4]);
         assert!(seen_emote, "emote was never used");
-        assert!(ticks < 3600 * 20, "too many wake-ups: {ticks}");
+        assert!(ticks < 3600 * 10, "too many wake-ups: {ticks}");
+    }
+
+    #[test]
+    fn walks_at_the_same_speed_however_long_the_waits_are() {
+        let pet = crate::sprite::test_pet();
+        for scale in [2.0, 3.0] {
+            let mut b = Brain::new("test", 42, scale, 8000.0, 1000.0, 0);
+            b.set(Pose::WalkRight, 60_000);
+            b.x = 0.0;
+            let (mut ms, mut ticks) = (0, 0);
+            while ms < 10_000 {
+                let wait = b.wait(&pet, 1000.0);
+                b.step(wait, 8000.0, 1000.0);
+                (ms, ticks) = (ms + wait, ticks + 1);
+            }
+            assert!((b.x / scale - 150.0).abs() < 2.0, "{}", b.x);
+            assert!(ticks <= 160, "{ticks}");
+        }
     }
 
     #[test]
