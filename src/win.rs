@@ -856,12 +856,11 @@ unsafe fn add_tray(hwnd: HWND) {
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = pokeball_icon();
+        nid.hIcon = pokeball_icon(SM_CXSMICON);
         for (i, c) in "tagalong".encode_utf16().enumerate() {
             nid.szTip[i] = c;
         }
         Shell_NotifyIconW(NIM_ADD, &nid);
-        DestroyIcon(nid.hIcon); // Windows keeps its own copy.
     }
 }
 
@@ -875,27 +874,12 @@ unsafe fn remove_tray(hwnd: HWND) {
     }
 }
 
-/// 16×16 Pokéball icon for the system tray.
-pub fn pokeball_icon() -> HICON {
-    let s: usize = 16;
-    let mut xor = vec![0u8; s * s * 4]; // BGRA
-    for y in 0..s {
-        for x in 0..s {
-            let (dx, dy) = (x as f32 - 7.5, y as f32 - 7.5);
-            if dx * dx + dy * dy > 56.0 { continue; }
-            let i = (y * s + x) * 4;
-            let (b, g, r) = if (7..=8).contains(&y) {
-                if (6..10).contains(&x) { (255u8, 255, 255) } else { (30, 30, 30) }
-            } else if y < 7 {
-                (40, 40, 220)
-            } else {
-                (235, 235, 235)
-            };
-            xor[i] = b; xor[i + 1] = g; xor[i + 2] = r; xor[i + 3] = 255;
-        }
+/// The program's own icon, as wide as `metric` says. Windows keeps and frees it.
+pub fn pokeball_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, size, size, LR_SHARED)
     }
-    let and_mask = vec![0u8; s * 2]; // 2 bytes per row, 16 rows
-    unsafe { CreateIcon(GetModuleHandleW(null()), s as i32, s as i32, 1, 32, and_mask.as_ptr(), xor.as_ptr()) }
 }
 
 // ── Tray menu ───────────────────────────────────────────────────────

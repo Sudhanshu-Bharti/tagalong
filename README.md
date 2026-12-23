@@ -1,38 +1,31 @@
 # tagalong
 
-A tiny desktop pet that walks along your taskbar. When the taskbar is hidden it walks along the
-bottom of the screen, and rides up and down as the taskbar slides.
+Tiny Pokémon that walk along your Windows taskbar, battle wild ones and grow with you while you work.
 
-```
-cargo build --release
-tagalong fetch pikachu       # download a Pokémon
-tagalong                     # run the pets that were out last time
-```
+![Lucario battles a wild Gengar above the taskbar, then catches it with a Pokéball](assets/battle.gif)
 
-On first launch it fetches Pikachu automatically.
+**[Download for Windows](https://github.com/Sudhanshu-Bharti/tagalong/releases/latest/download/tagalong.exe)** · one small file, nothing to install · [all versions](https://github.com/Sudhanshu-Bharti/tagalong/releases)
 
-| | Windows | macOS / Linux |
-|---|---|---|
-| Left-click | hop | hop, +10 XP |
-| Battle and catch wild Pokémon | yes | no |
-| See level, XP and next evolution | hover | no |
-| Pick up and drop | drag | no |
-| Evolve at the right level | yes | no |
-| Choose pets | Pokédex or tray icon menu, up to 6 at once | right-click for the next one |
-| Send a pet home | right-click it | no |
-| Mega Evolve | right-click a pet at Lv. 50 | no |
-| Get new ones | catch them | `tagalong fetch <name>` |
-| Start with the computer | tray icon menu | no |
-| Quit | tray icon menu | middle-click |
-| System tray icon | yes (Pokéball) | no |
-| Walks on the taskbar | yes | no, on the screen edge |
-| Hides for full-screen apps and when locked | yes, and earns no XP meanwhile | no |
+- **Wild Pokémon** walk in as shadows. Battle them, throw a Pokéball, and they join you.
+- **984 to collect**, from all nine generations. Some are shiny, some only come out at night.
+- **They grow**: levels, evolutions, and Mega Evolution from level 50.
+- **They stay out of the way**: no sounds or notifications, hidden during full-screen apps, and about 1% of
+  one processor core for four pets.
 
-## Pokédex (Windows)
+Run `tagalong.exe` and Pikachu comes out. Everything else is in the Pokéball icon next to the clock.
+
+> Windows may say it does not know this app, because the download is not signed. Choose **More info**,
+> then **Run anyway**. Versions after v0.7.0 are built by GitHub from this code, and you can check yours
+> with `gh attestation verify tagalong.exe --repo Sudhanshu-Bharti/tagalong`.
+
+## Pokédex
+
+![The Pokédex: a party row, a grid of collected Pokémon and silhouettes, and details about Charizard](assets/pokedex.png)
 
 Tray icon → Pokédex… shows every Pokémon: yours in colour with their level, the rest as silhouettes.
-Click one of yours to bring it out or send it home, or any other to track it: every second wild
-Pokémon is then the tracked one. The footer shows types, stats and weaknesses. Type to search.
+Click one to see its types, weaknesses, stats and evolutions. The button below brings it out, sends it
+home, or tracks it: every second wild Pokémon is then the tracked one. Double-clicking does the same.
+Search by name or number, filter by type or region, and sort by level or newest.
 
 ## Wild Pokémon (Windows)
 
@@ -57,19 +50,43 @@ Pokémon of its own level. Evolving keeps its XP. One Pokémon in 20 is shiny, a
 right-click one to change it for 5 minutes. Level and XP stay the same. The Pokédex marks them
 "Mega" or "Primal", in yellow once you have done it.
 
-## Pokémon (Gen 1–9)
+## What works where
+
+macOS and Linux have a simple version: pets that walk along the bottom of the screen.
+
+| | Windows | macOS / Linux |
+|---|---|---|
+| Left-click | hop | hop, +10 XP |
+| Battle and catch wild Pokémon | yes | no |
+| See level, XP and next evolution | hover | no |
+| Pick up and drop | drag | no |
+| Evolve at the right level | yes | no |
+| Choose pets | Pokédex or tray icon menu, up to 6 at once | right-click for the next one |
+| Send a pet home | right-click it | no |
+| Mega Evolve | right-click a pet at Lv. 50 | no |
+| Get new ones | catch them | `tagalong fetch <name>` |
+| Start with the computer | tray icon menu | no |
+| Quit | tray icon menu | middle-click |
+| System tray icon | yes (Pokéball) | no |
+| Walks on the taskbar | yes | no, on the screen edge |
+| Hides for full-screen apps and when locked | yes, and earns no XP meanwhile | no |
+
+## Building it yourself
+
+You need [Rust](https://rustup.rs).
 
 ```
-tagalong fetch pikachu       # by name
-tagalong fetch 6             # by Pokédex number
+cargo build --release
+```
+
+The program also takes commands:
+
+```
+tagalong                     # run the pets that were out last time
+tagalong fetch pikachu       # download a Pokémon, by name or number
 tagalong search eevee        # find by partial name
 tagalong list                # show installed pets
 ```
-
-Types, stats and catch rates (`src/species.csv`) come from [PokeAPI](https://pokeapi.co).
-Sprites come from [SpriteCollab](https://github.com/PMDCollab/SpriteCollab) (CC BY-NC 4.0).
-Sprites are downloaded on demand. Only the Pokédex silhouettes, made from them, are bundled
-(`src/silhouettes.png`, same licence). About 40 of the 1025 Pokémon have no sprites there yet.
 
 ## Adding custom pets
 
@@ -98,3 +115,15 @@ either eight rows (row 3 faces right, row 7 faces left) or one row that faces ri
 - `encounter.rs`: wild Pokémon on screen on Windows
 - `dex.rs`: the Pokédex window on Windows
 - `win.rs`: native Windows window; `other.rs`: macOS and Linux via winit
+
+## Credits and licence
+
+This is an unofficial fan project, free and not for sale. It is not connected to Nintendo, Game Freak,
+Creatures or The Pokémon Company. Pokémon and its characters are their trademarks.
+
+- The code is under the [MIT licence](LICENSE).
+- The sprites are by the artists of [SpriteCollab](https://github.com/PMDCollab/SpriteCollab), under
+  CC BY-NC 4.0, so not for commercial use. They are downloaded when needed. Only the silhouettes and the
+  pictures on this page, made from them, are in this repository, under the same licence. About 40 of the
+  1025 Pokémon have no sprites there yet.
+- Types, stats and catch rates (`src/species.csv`) come from [PokeAPI](https://pokeapi.co).

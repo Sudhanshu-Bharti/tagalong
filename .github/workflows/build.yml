@@ -1,0 +1,43 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked
+
+  # Pushing a tag such as v1.2.3 builds and publishes that version.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked
+      # Lets anyone check that the download was built from this code.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: target/release/tagalong.exe
+      - run: gh release create $env:GITHUB_REF_NAME target/release/tagalong.exe --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

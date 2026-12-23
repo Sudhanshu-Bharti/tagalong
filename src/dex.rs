@@ -158,7 +158,7 @@ pub fn show(host: HWND) {
         static REGISTER: std::sync::Once = std::sync::Once::new();
         REGISTER.call_once(|| {
             for (name, proc, icon) in [
-                (w!("tagalong_dex"), wndproc as unsafe extern "system" fn(_, _, _, _) -> _, pokeball_icon()),
+                (w!("tagalong_dex"), wndproc as unsafe extern "system" fn(_, _, _, _) -> _, pokeball_icon(SM_CXICON)),
                 (w!("tagalong_grid"), grid_wndproc, null_mut()),
             ] {
                 RegisterClassW(&WNDCLASSW {

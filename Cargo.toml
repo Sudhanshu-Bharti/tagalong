@@ -2,7 +2,9 @@
 name = "tagalong"
 version = "0.7.0"
 edition = "2024"
-description = "A tiny desktop pet that walks along your taskbar"
+description = "Tiny Pokémon desktop pets that walk along your taskbar"
+license = "MIT"
+repository = "https://github.com/Sudhanshu-Bharti/tagalong"
 
 [dependencies]
 png = "0.18"
@@ -19,6 +21,9 @@ windows-sys = { version = "0.61", features = [
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
 # Released softbuffer (0.4.8) cannot draw transparent windows; move to crates.io once AlphaMode ships.
 softbuffer = { git = "https://github.com/rust-windowing/softbuffer", rev = "9a7c9caf4ac29a8ae361d68c9a5babb97e36dc70", default-features = false, features = ["x11", "x11-dlopen"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = "s"

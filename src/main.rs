@@ -26,7 +26,7 @@ fn main() {
             match fetch::fetch(query, None) {
                 Ok(name) => {
                     let shiny = if state::is_shiny(&name) { "shiny " } else { "" };
-                    println!("Done! You got a {shiny}{name}.");
+                    println!("Done! You got {shiny}{name}.");
                     let mut party = sprite::saved();
                     if party.len() < sprite::PARTY && !party.contains(&name) {
                         party.push(name);
