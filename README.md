@@ -6,7 +6,7 @@ bottom of the screen, and rides up and down as the taskbar slides.
 ```
 cargo build --release
 tagalong fetch pikachu       # download a Pokémon
-tagalong                     # run the last one you picked
+tagalong                     # run the pets that were out last time
 ```
 
 On first launch it fetches Pikachu automatically.
@@ -15,14 +15,23 @@ On first launch it fetches Pikachu automatically.
 |---|---|---|
 | Left-click | hop | hop |
 | See level, XP and next evolution | hover | no |
-| Choose a pet | tray icon menu | right-click for the next one |
+| Pick up and drop | drag | no |
+| Evolve at the right level | yes | no |
+| Choose pets | tray icon menu, up to 6 at once | right-click for the next one |
+| Send a pet home | right-click it | no |
 | Fetch new | tray icon → Fetch Pokémon… | `tagalong fetch <name>` |
+| Start with the computer | tray icon menu | no |
 | Quit | tray icon menu | middle-click |
 | System tray icon | yes (Pokéball) | no |
 | Walks on the taskbar | yes | no, on the screen edge |
 | Hides for full-screen apps | yes | no |
 
-## Pokémon (Gen 1–9, all 1025)
+## Levels
+
+A pet earns 1 XP every 10 seconds and 10 XP per click. Evolving keeps its XP. One fetch in 20 is
+shiny, and a shiny stays shiny when it evolves.
+
+## Pokémon (Gen 1–9)
 
 ```
 tagalong fetch pikachu       # by name
@@ -32,7 +41,7 @@ tagalong list                # show installed pets
 ```
 
 Sprites come from [SpriteCollab](https://github.com/PMDCollab/SpriteCollab) (CC BY-NC 4.0).
-Downloaded on demand via curl, not bundled. Right-click the pet to switch.
+Downloaded on demand, not bundled. About 50 of the 1025 Pokémon have no sprites there yet.
 
 ## Adding custom pets
 
@@ -55,5 +64,6 @@ either eight rows (row 3 faces right, row 7 faces left) or one row that faces ri
 - `brain.rs`: what the pet does and where; no OS calls
 - `sprite.rs`: loads sprite packs from `~/.tagalong/pets/`
 - `pokedex.rs`: all 1025 Pokémon names for search/fetch
-- `fetch.rs`: downloads from SpriteCollab via curl
+- `fetch.rs`: downloads from SpriteCollab
+- `state.rs`: XP, levels, shinies and evolutions
 - `win.rs`: native Windows window; `other.rs`: macOS and Linux via winit

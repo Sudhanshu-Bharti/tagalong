@@ -30,7 +30,7 @@ struct Live {
     shown: Option<(usize, usize)>,
 }
 
-pub fn run(name: &str) {
+pub fn run(names: &[String]) {
     let mut builder = EventLoop::builder();
     #[cfg(target_os = "macos")]
     {
@@ -38,7 +38,7 @@ pub fn run(name: &str) {
         builder.with_activation_policy(ActivationPolicy::Accessory); // no Dock icon
     }
     let event_loop = builder.build().expect("no display to walk on");
-    event_loop.run_app(&mut App { name: name.to_owned(), live: None }).expect("event loop failed");
+    event_loop.run_app(&mut App { name: names.first().cloned().unwrap_or_default(), live: None }).expect("event loop failed");
 }
 
 impl ApplicationHandler for App {
@@ -54,7 +54,7 @@ impl ApplicationHandler for App {
             Ok(pet) => pet,
             Err(_) => {
                 eprintln!("No pets installed. Fetching Pikachu...");
-                match crate::fetch::fetch("pikachu") {
+                match crate::fetch::fetch("pikachu", None) {
                     Ok(name) => { self.name = name; }
                     Err(e) => { eprintln!("{e}\nRun: tagalong fetch pikachu"); std::process::exit(1); }
                 }
@@ -108,7 +108,7 @@ impl ApplicationHandler for App {
                 }
                 MouseButton::Right => {
                     self.name = live.next_pet(&self.name);
-                    sprite::save(&self.name);
+                    sprite::save(std::slice::from_ref(&self.name));
                     live.tick(el);
                 }
                 MouseButton::Middle => {

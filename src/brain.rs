@@ -36,6 +36,8 @@ pub struct Brain {
     n_emotes: usize,
     pub xp: u32,
     xp_timer: u32,
+    /// Until it can greet another pet again.
+    meet_left: u32,
     name: String,
 }
 
@@ -44,7 +46,7 @@ impl Brain {
         let xp = state::load_xp(name);
         let mut b = Brain {
             x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0,
-            scale, seed: seed | 1, emote_idx: 0, n_emotes, xp, xp_timer: 0,
+            scale, seed: seed | 1, emote_idx: 0, n_emotes, xp, xp_timer: 0, meet_left: 5000,
             name: name.to_owned(),
         };
         b.x = b.rand(0, width.max(1.0) as u32) as f32;
@@ -84,6 +86,7 @@ impl Brain {
         if self.pose_left == 0 {
             self.next_pose();
         }
+        self.meet_left = self.meet_left.saturating_sub(dt);
         // +1 XP every 10 seconds, not counting time the computer was asleep.
         self.xp_timer += dt.min(MAX_WAIT);
         let event = if self.xp_timer >= 10_000 {
@@ -122,8 +125,14 @@ impl Brain {
         event
     }
 
-    /// Clicked: wake up, hop, play a random emote, and earn XP.
+    /// Clicked: cheer and earn XP.
     pub fn poke(&mut self) -> Event {
+        self.cheer();
+        self.gain_xp(10)
+    }
+
+    /// Wake up, hop, and play the next emote.
+    pub fn cheer(&mut self) {
         if self.n_emotes > 0 {
             self.emote_idx = (self.emote_idx + 1) % self.n_emotes;
             self.set(Pose::Emote, 1500);
@@ -133,7 +142,28 @@ impl Brain {
         if self.vy == 0.0 {
             self.vy = -90.0 * self.scale;
         }
-        self.gain_xp(10)
+    }
+
+    /// Two pets that bump into each other cheer, then leave each other alone for a while.
+    pub fn greet(&mut self, other: &mut Brain, gap: f32) -> bool {
+        let free = |b: &Brain| b.meet_left == 0 && b.vy == 0.0 && !matches!(b.pose, Pose::Sleep | Pose::Emote);
+        let met = gap.abs() < 24.0 * self.scale && free(self) && free(other);
+        if met {
+            for b in [self, other] {
+                b.cheer();
+                b.meet_left = 60_000;
+            }
+        }
+        met
+    }
+
+    /// Dangling from the mouse, legs kicking. Letting go above the floor makes it fall.
+    pub fn carry(&mut self, dt: u32, x: f32, y: f32) {
+        if self.pose != Pose::WalkRight {
+            self.set(Pose::WalkRight, 0);
+        }
+        self.anim_ms = self.anim_ms.wrapping_add(dt);
+        (self.x, self.y, self.vy, self.pose_left) = (x, y, 0.0, 500);
     }
 
     /// Being looked at: stop walking, but let a sleeping pet sleep and an emote finish.
@@ -248,6 +278,29 @@ mod tests {
             b.step(100, 800.0, 1000.0);
         }
         assert_eq!((b.x, b.pose), (x, Pose::Idle));
+    }
+
+    #[test]
+    fn pets_greet_once_when_they_meet() {
+        let new = || Brain::new("test", 7, 2.0, 800.0, 1000.0, 1);
+        let (mut a, mut b) = (new(), new());
+        assert!(!a.greet(&mut b, 0.0), "too soon after appearing");
+        (a.meet_left, b.meet_left) = (0, 0);
+        assert!(!a.greet(&mut b, 100.0), "too far apart");
+        assert!(a.greet(&mut b, -10.0));
+        assert_eq!((a.pose, b.pose), (Pose::Emote, Pose::Emote));
+        assert!(!a.greet(&mut b, 0.0));
+    }
+
+    #[test]
+    fn falls_back_to_the_floor_when_dropped() {
+        let mut b = Brain::new("test", 7, 2.0, 800.0, 1000.0, 0);
+        b.carry(16, 300.0, 200.0);
+        assert_eq!((b.x, b.y), (300.0, 200.0));
+        for _ in 0..300 {
+            b.step(16, 800.0, 1000.0);
+        }
+        assert_eq!((b.y, b.vy), (1000.0, 0.0));
     }
 
     #[test]

@@ -1,4 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+// The party, the card and evolving are only on Windows so far.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod brain;
 mod fetch;
@@ -18,8 +20,16 @@ fn main() {
                 eprintln!("Usage: tagalong fetch <pokemon-name-or-number>");
                 std::process::exit(1);
             });
-            match fetch::fetch(query) {
-                Ok(name) => println!("Done! Right-click the pet to switch to {name}."),
+            match fetch::fetch(query, None) {
+                Ok(name) => {
+                    let shiny = if state::is_shiny(&name) { "shiny " } else { "" };
+                    println!("Done! You got a {shiny}{name}.");
+                    let mut party = sprite::saved();
+                    if party.len() < sprite::PARTY && !party.contains(&name) {
+                        party.push(name);
+                        sprite::save(&party);
+                    }
+                }
                 Err(e) => { eprintln!("{e}"); std::process::exit(1); }
             }
         }
@@ -47,10 +57,8 @@ fn main() {
         }
         Some("help" | "--help" | "-h") => help(),
         _ => {
-            let name = args.get(1).cloned()
-                .or_else(sprite::saved)
-                .unwrap_or_default();
-            platform::run(&name);
+            let names = if args.len() > 1 { args[1..].to_vec() } else { sprite::saved() };
+            platform::run(&names);
         }
     }
 }
@@ -58,8 +66,8 @@ fn main() {
 fn help() {
     println!("tagalong - a tiny desktop pet\n");
     println!("Usage:");
-    println!("  tagalong                    Run the last pet you picked");
-    println!("  tagalong <pet>              Run a specific pet");
+    println!("  tagalong                    Run the pets that were out last time");
+    println!("  tagalong <pet>...           Run specific pets");
     println!("  tagalong fetch <pokemon>    Download a Pokémon sprite");
     println!("  tagalong search <query>     Search Pokémon by name");
     println!("  tagalong list               List installed pets");

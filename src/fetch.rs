@@ -1,39 +1,74 @@
 //! Downloads Pokémon sprites from SpriteCollab into ~/.tagalong/pets/.
 
-use crate::{pokedex, sprite};
-use std::fs;
+use crate::{pokedex, sprite, state};
+use net::Session;
+use std::{fs, path::Path};
 
 const BASE: &str = "https://raw.githubusercontent.com/PMDCollab/SpriteCollab/master/sprite";
 
-pub fn fetch(query: &str) -> Result<String, String> {
+/// One fetch in this many is shiny.
+const SHINY_ODDS: u32 = 20;
+
+/// `shiny` is `None` to leave it to luck. A Pokémon without shiny art comes in its normal colours.
+pub fn fetch(query: &str, shiny: Option<bool>) -> Result<String, String> {
     let (id, name) = pokedex::lookup(query)
         .ok_or_else(|| format!("No Pokémon matches \"{query}\". Try a name or Pokédex number."))?;
     let dir = sprite::packs_dir().join(&name);
-    if dir.join("AnimData.xml").is_file() {
+    let installed = dir.join("AnimData.xml").is_file();
+    if installed && (shiny != Some(true) || state::is_shiny(&name)) {
         return Err(format!("{name} is already installed. Delete the folder to re-fetch."));
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
 
-    let base = format!("{BASE}/{id:04}");
     let session = Session::open()?;
-
-    for file in ["AnimData.xml", "Walk-Anim.png"] {
-        session.download(&format!("{base}/{file}"), &dir.join(file))
-            .map_err(|e| { let _ = fs::remove_dir_all(&dir); e })?;
-    }
-    for file in ["Idle-Anim.png", "Sleep-Anim.png", "Attack-Anim.png", "Charge-Anim.png",
-                  "Shoot-Anim.png", "Strike-Anim.png", "Swing-Anim.png", "Double-Anim.png",
-                  "Rotate-Anim.png", "Hop-Anim.png", "Hurt-Anim.png", "Faint-Anim.png"] {
-        let _ = session.download(&format!("{base}/{file}"), &dir.join(file));
-    }
-
-    sprite::save(&name);
+    let lucky = || std::time::UNIX_EPOCH.elapsed().is_ok_and(|d| d.subsec_micros() % SHINY_ODDS == 0);
+    let shiny_files = if shiny.unwrap_or_else(lucky) {
+        download(&session, &format!("{BASE}/{id:04}/0000/0001")).ok()
+    } else {
+        None
+    };
+    let is_shiny = shiny_files.is_some();
+    let files = match shiny_files {
+        Some(files) => files,
+        None if installed => return Err(format!("There is no shiny {name}.")),
+        None => download(&session, &format!("{BASE}/{id:04}"))?,
+    };
+    install(&dir, &files, is_shiny).map_err(|e| format!("Could not save {name}: {e}"))?;
     Ok(name)
+}
+
+type Files = Vec<(String, Vec<u8>)>;
+
+/// Everything goes to memory first, so a dropped connection never leaves half a Pokémon behind.
+fn download(session: &Session, base: &str) -> Result<Files, String> {
+    let get = |file: String| session.download(&format!("{base}/{file}")).map(|data| (file, data));
+    let mut files = vec![get("Walk-Anim.png".into())?];
+    let xml = get("AnimData.xml".into())?;
+    for anim in ["Idle", "Sleep"].iter().chain(sprite::EMOTES) {
+        files.extend(get(format!("{anim}-Anim.png")));
+    }
+    // Last, because a folder counts as installed once this file is there.
+    files.push(xml);
+    Ok(files)
+}
+
+fn install(dir: &Path, files: &Files, shiny: bool) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    // A shiny can replace the normal colours: drop old sheets, keep the XP.
+    for old in fs::read_dir(dir)?.flatten() {
+        let name = old.file_name();
+        if name == "AnimData.xml" || name == "shiny" || name.to_string_lossy().ends_with("-Anim.png") {
+            fs::remove_file(old.path())?;
+        }
+    }
+    if shiny {
+        fs::write(dir.join("shiny"), "")?;
+    }
+    files.iter().try_for_each(|(name, data)| fs::write(dir.join(name), data))
 }
 
 #[cfg(windows)]
 mod net {
-    use std::{fs, path::Path, ptr::{null, null_mut}};
+    use std::ptr::{null, null_mut};
 
     #[link(name = "wininet")]
     unsafe extern "system" {
@@ -54,7 +89,7 @@ mod net {
             Ok(Self(h))
         }
 
-        pub fn download(&self, url: &str, dest: &Path) -> Result<(), String> {
+        pub fn download(&self, url: &str) -> Result<Vec<u8>, String> {
             let url_w: Vec<u16> = url.encode_utf16().chain([0]).collect();
             unsafe {
                 // INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_CACHE_WRITE
@@ -71,18 +106,17 @@ mod net {
                 }
                 let mut data = Vec::new();
                 let mut buf = [0u8; 8192];
-                loop {
+                let complete = loop {
                     let mut n = 0u32;
-                    if InternetReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut n) == 0 || n == 0 {
-                        break;
-                    }
+                    if InternetReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut n) == 0 { break false; }
+                    if n == 0 { break true; }
                     data.extend_from_slice(&buf[..n as usize]);
-                }
+                };
                 InternetCloseHandle(handle);
-                if data.is_empty() {
-                    return Err(format!("Empty response: {url}"));
+                if !complete || data.is_empty() {
+                    return Err(format!("Download was cut off: {url}"));
                 }
-                fs::write(dest, &data).map_err(|e| format!("Write failed: {e}"))
+                Ok(data)
             }
         }
     }
@@ -96,26 +130,41 @@ mod net {
 
 #[cfg(not(windows))]
 mod net {
-    use std::{fs, path::Path, process::Command};
+    use std::process::Command;
 
     pub struct Session;
 
     impl Session {
         pub fn open() -> Result<Self, String> { Ok(Self) }
 
-        pub fn download(&self, url: &str, dest: &Path) -> Result<(), String> {
+        pub fn download(&self, url: &str) -> Result<Vec<u8>, String> {
             let out = Command::new("curl")
-                .args(["-fsSL", "--max-time", "30", "-o"])
-                .arg(dest).arg(url).output()
+                .args(["-fsSL", "--max-time", "30"])
+                .arg(url).output()
                 .map_err(|e| format!("curl is needed to download sprites: {e}"))?;
             if !out.status.success() {
-                let _ = fs::remove_file(dest);
                 let msg = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("Download failed: {url}\n  {}", msg.trim()));
             }
-            Ok(())
+            Ok(out.stdout)
         }
     }
 }
 
-use net::Session;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installing_a_shiny_replaces_sheets_but_keeps_xp() {
+        let dir = std::env::temp_dir().join(format!("tagalong-install-{}", std::process::id()));
+        let files = |names: &[&str]| names.iter().map(|n| (n.to_string(), b"x".to_vec())).collect::<Files>();
+        install(&dir, &files(&["Walk-Anim.png", "Hop-Anim.png", "AnimData.xml"]), false).unwrap();
+        fs::write(dir.join("xp"), "259").unwrap();
+        install(&dir, &files(&["Walk-Anim.png", "AnimData.xml"]), true).unwrap();
+        assert!(dir.join("shiny").is_file() && dir.join("Walk-Anim.png").is_file());
+        assert!(!dir.join("Hop-Anim.png").exists());
+        assert_eq!(fs::read_to_string(dir.join("xp")).unwrap(), "259");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

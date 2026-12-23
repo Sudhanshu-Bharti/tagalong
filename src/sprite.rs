@@ -126,14 +126,19 @@ pub fn packs_dir() -> PathBuf {
     home().join("pets")
 }
 
-pub fn saved() -> Option<String> {
-    Some(fs::read_to_string(home().join("current")).ok()?.trim().to_owned())
+/// Most pets out at once.
+pub const PARTY: usize = 6;
+
+/// The pets that were out last time, one name per line.
+pub fn saved() -> Vec<String> {
+    let text = fs::read_to_string(home().join("current")).unwrap_or_default();
+    text.lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()
 }
 
-pub fn save(name: &str) {
+pub fn save(names: &[String]) {
     // Losing the choice only means the default pet next time.
     let _ = fs::create_dir_all(packs_dir());
-    let _ = fs::write(home().join("current"), name);
+    let _ = fs::write(home().join("current"), names.join("\n"));
 }
 
 pub fn names() -> Vec<String> {
@@ -163,6 +168,9 @@ pub fn test_pet() -> Pet {
     Pet { w: 4, h: 4, anims: [anim(0xff0000ff), anim(0xff00ff00), anim(0xffff0000), anim(0xff808080)], emotes: vec![anim(0xffaabb00)] }
 }
 
+/// Animations played now and then, and when clicked.
+pub const EMOTES: &[&str] = &["Attack", "Charge", "Shoot", "Strike", "Swing", "Double", "Rotate", "Hop", "Hurt", "Faint"];
+
 fn load_pack(dir: &Path) -> Result<RawPet, String> {
     let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
@@ -176,7 +184,7 @@ fn load_pack(dir: &Path) -> Result<RawPet, String> {
         .unwrap_or_else(|_| Anim { frames: vec![(walk_right.frames[0].0.clone(), 1000)] });
     let sleep = first("Sleep").unwrap_or_else(|_| idle.clone());
     let mut emotes = Vec::new();
-    for name in ["Attack", "Charge", "Shoot", "Strike", "Swing", "Double", "Rotate", "Hop", "Hurt", "Faint"] {
+    for name in EMOTES {
         if let Ok(a) = first(name) { emotes.push(a); }
     }
     Ok(RawPet { walk_left, walk_right, idle, sleep, emotes })
