@@ -30,20 +30,40 @@ pub fn fetch(query: &str) -> Result<String, String> {
 
 #[cfg(windows)]
 fn download(url: &str, dest: &Path) -> Result<(), String> {
-    #[link(name = "urlmon")]
+    use std::ptr::null;
+    #[link(name = "wininet")]
     unsafe extern "system" {
-        fn URLDownloadToFileW(
-            caller: *mut u8, url: *const u16, file: *const u16, reserved: u32, cb: *mut u8,
-        ) -> i32;
+        fn InternetOpenW(a: *const u16, t: u32, p: *const u16, b: *const u16, f: u32) -> *mut u8;
+        fn InternetOpenUrlW(s: *mut u8, u: *const u16, h: *const u16, hl: u32, f: u32, c: usize) -> *mut u8;
+        fn InternetReadFile(h: *mut u8, buf: *mut u8, sz: u32, rd: *mut u32) -> i32;
+        fn InternetCloseHandle(h: *mut u8) -> i32;
     }
     let url_w: Vec<u16> = url.encode_utf16().chain([0]).collect();
-    let path_w: Vec<u16> = dest.to_string_lossy().encode_utf16().chain([0]).collect();
-    let hr = unsafe {
-        URLDownloadToFileW(std::ptr::null_mut(), url_w.as_ptr(), path_w.as_ptr(), 0, std::ptr::null_mut())
-    };
-    if hr == 0 { Ok(()) } else {
-        let _ = fs::remove_file(dest);
-        Err(format!("Download failed: {url} (0x{hr:08X})"))
+    let agent: Vec<u16> = "tagalong/0.1".encode_utf16().chain([0]).collect();
+    unsafe {
+        let session = InternetOpenW(agent.as_ptr(), 0, null(), null(), 0);
+        if session.is_null() { return Err("Could not open internet session".into()); }
+        // INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_CACHE_WRITE
+        let handle = InternetOpenUrlW(session, url_w.as_ptr(), null(), 0, 0x84800000, 0);
+        if handle.is_null() {
+            InternetCloseHandle(session);
+            return Err(format!("Download failed: {url}"));
+        }
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut n = 0u32;
+            if InternetReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut n) == 0 || n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n as usize]);
+        }
+        InternetCloseHandle(handle);
+        InternetCloseHandle(session);
+        if data.is_empty() {
+            return Err(format!("Empty response: {url}"));
+        }
+        fs::write(dest, &data).map_err(|e| format!("Write failed: {e}"))
     }
 }
 

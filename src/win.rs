@@ -430,15 +430,25 @@ unsafe fn show_fetch_dialog(owner: HWND) {
 unsafe fn populate_list(dlg: HWND, query: &str) {
     unsafe {
         let list = GetDlgItem(dlg, IDC_LIST as i32);
+        let status = GetDlgItem(dlg, IDC_STATUS as i32);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        let installed = sprite::names();
         let results = crate::pokedex::search(query);
+        let count = results.len();
         for (id, name) in &results {
-            let label = wide(&format!("#{id:04}  {name}"));
+            let mark = if installed.iter().any(|n| n == name) { "\u{2713} " } else { "" };
+            let label = wide(&format!("{mark}#{id:04}  {name}"));
             SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as _);
         }
         if !results.is_empty() {
             SendMessageW(list, LB_SETCURSEL, 0, 0);
         }
+        let msg = if query.is_empty() {
+            format!("{count} Pok\u{00e9}mon \u{00b7} \u{2713} = installed \u{00b7} double-click to fetch")
+        } else {
+            format!("{count} match{} for \"{query}\"", if count == 1 { "" } else { "es" })
+        };
+        SetWindowTextW(status, wide(&msg).as_ptr());
     }
 }
 
@@ -486,8 +496,9 @@ unsafe fn do_fetch(hwnd: HWND) {
                 let mut buf = [0u16; 256];
                 SendMessageW(list, LB_GETTEXT, sel as _, buf.as_mut_ptr() as _);
                 let s = String::from_utf16_lossy(&buf);
-                // Strip the "#0025  " prefix → just the name.
-                s.trim_matches('\0').split("  ").last().unwrap_or("").trim().to_owned()
+                // Strip "✓ #0025  " or "#0025  " prefix → just the name.
+                let s = s.trim_matches('\0');
+                s.split("  ").last().unwrap_or("").trim().to_owned()
             } else {
                 let mut buf = [0u16; 128];
                 let len = GetWindowTextW(edit, buf.as_mut_ptr(), 128);
