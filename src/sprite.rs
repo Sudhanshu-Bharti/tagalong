@@ -64,6 +64,22 @@ pub struct Pet {
     pub emotes: Vec<Anim>,
 }
 
+impl Pet {
+    /// Only its shape: dark, with a light edge that shows on any background.
+    pub fn shadow(&mut self) {
+        for (f, _) in self.anims.iter_mut().chain(&mut self.emotes).flat_map(|a| &mut a.frames) {
+            let old = f.clone();
+            let solid = |x: usize, y: usize| x < old.w && y < old.h && old.px[y * old.w + x] >> 24 > 127;
+            for (i, p) in f.px.iter_mut().enumerate() {
+                let (x, y) = (i % old.w, i / old.w);
+                // Below 0 wraps around to far outside.
+                let inside = solid(x.wrapping_sub(1), y) && solid(x + 1, y) && solid(x, y.wrapping_sub(1)) && (solid(x, y + 1) || y + 1 == old.h);
+                *p = if !solid(x, y) { 0 } else if inside { 0xff2a_2632 } else { 0xffa8_a4b8 };
+            }
+        }
+    }
+}
+
 impl RawPet {
     pub fn finish(self, scale: usize) -> Pet {
         let left = self.walk_left.unwrap_or_else(|| Anim {
@@ -137,6 +153,23 @@ pub fn mega_dir(name: &str) -> PathBuf {
     packs_dir().join(name).join("mega")
 }
 
+/// Holds the art of the wild Pokémon that is here now.
+pub fn wild_dir() -> PathBuf {
+    home().join("wild")
+}
+
+/// The Pokémon the user is looking for.
+pub fn tracked() -> Option<String> {
+    fs::read_to_string(home().join("tracked")).ok().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
+pub fn track(name: Option<&str>) {
+    let _ = match name {
+        Some(name) => fs::write(home().join("tracked"), name),
+        None => fs::remove_file(home().join("tracked")),
+    };
+}
+
 /// Most pets out at once.
 pub const PARTY: usize = 6;
 
@@ -171,8 +204,32 @@ pub fn load(name: &str, scale: usize) -> Result<Pet, String> {
     load_pack(&packs_dir().join(name)).map(|p| p.finish(scale)).map_err(|e| format!("{name}: {e}"))
 }
 
-pub fn load_mega(name: &str, scale: usize) -> Result<Pet, String> {
-    load_pack(&mega_dir(name)).map(|p| p.finish(scale)).map_err(|e| format!("{name}: {e}"))
+pub fn load_dir(dir: &Path, scale: usize) -> Result<Pet, String> {
+    load_pack(dir).map(|p| p.finish(scale)).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Facing sideways all the time. Its three emotes are attacking, being hit and fainting.
+pub fn load_battle(dir: &Path, scale: usize, right: bool) -> Result<Pet, String> {
+    let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
+    let (walk_left, walk_right) = load_walk(dir, &doc)?;
+    let side = |names: &[&str]| names.iter().find_map(|name| {
+        let mut rows = load_anim(dir, &doc, name).ok()?;
+        let row = if rows.len() == 8 { if right { RIGHT } else { LEFT } } else { 0 };
+        Some(rows.swap_remove(row))
+    });
+    let idle = side(&["Idle"]).unwrap_or_else(|| {
+        let walk = if right { &walk_right } else { walk_left.as_ref().unwrap_or(&walk_right) };
+        Anim { frames: vec![(walk.frames[0].0.clone(), 1000)] }
+    });
+    let attack = side(&["Attack", "Strike", "Swing", "Shoot", "Charge"]).unwrap_or_else(|| idle.clone());
+    let hurt = side(&["Hurt"]).unwrap_or_else(|| idle.clone());
+    let mut faint = side(&["Faint", "Sleep"]).unwrap_or_else(|| hurt.clone());
+    // It stays down.
+    if let Some(last) = faint.frames.last_mut() {
+        last.1 = 60_000;
+    }
+    Ok(RawPet { walk_left, walk_right, sleep: idle.clone(), idle, emotes: vec![attack, hurt, faint] }.finish(scale))
 }
 
 /// A tiny synthetic pet for tests that need a Pet without network or disk packs.
@@ -223,11 +280,7 @@ pub fn silhouettes() -> Frame {
 fn load_pack(dir: &Path) -> Result<RawPet, String> {
     let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
-    let (walk_left, walk_right) = {
-        let rows = load_anim(dir, &doc, "Walk")?;
-        // Eight rows go counter-clockwise from "towards the viewer": 2 is right, 6 is left.
-        if rows.len() == 8 { (Some(rows[6].clone()), rows[2].clone()) } else { (None, rows[0].clone()) }
-    };
+    let (walk_left, walk_right) = load_walk(dir, &doc)?;
     let first = |name| load_anim(dir, &doc, name).map(|mut rows| rows.swap_remove(0));
     let idle = first("Idle")
         .unwrap_or_else(|_| Anim { frames: vec![(walk_right.frames[0].0.clone(), 1000)] });
@@ -237,6 +290,16 @@ fn load_pack(dir: &Path) -> Result<RawPet, String> {
         if let Ok(a) = first(name) { emotes.push(a); }
     }
     Ok(RawPet { walk_left, walk_right, idle, sleep, emotes })
+}
+
+/// Eight rows go counter-clockwise from "towards the viewer".
+const RIGHT: usize = 2;
+const LEFT: usize = 6;
+
+/// To the left, if it has its own art, and to the right.
+fn load_walk(dir: &Path, doc: &roxmltree::Document) -> Result<(Option<Anim>, Anim), String> {
+    let mut rows = load_anim(dir, doc, "Walk")?;
+    Ok(if rows.len() == 8 { (Some(rows.swap_remove(LEFT)), rows.swap_remove(RIGHT)) } else { (None, rows.swap_remove(0)) })
 }
 
 /// One `Anim` per facing direction.

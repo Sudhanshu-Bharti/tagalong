@@ -33,6 +33,16 @@ pub fn evolution(name: &str) -> Option<(&'static str, u16)> {
     EVOLUTIONS.iter().find(|(from, ..)| *from == name).map(|(_, to, at)| (*to, *at))
 }
 
+/// The level at which something evolves into this one, or 0.
+pub fn evolves_at(name: &str) -> u16 {
+    EVOLUTIONS.iter().find(|(_, to, _)| *to == name).map_or(0, |e| e.2)
+}
+
+/// XP at the start of a level.
+pub fn xp_at(level: u16) -> u32 {
+    (level as u32 - 1).pow(2) * 10
+}
+
 /// The evolved form keeps the XP, unless it already had more of its own.
 pub fn carry_xp(xp: u32, into: &str) {
     save_xp(into, xp.max(load_xp(into)));
@@ -599,5 +609,6 @@ mod tests {
         assert_eq!((level(9), progress(9)), (1, (9, 10)));
         assert_eq!((level(10), progress(10)), (2, (0, 30)));
         assert_eq!((level(259), progress(259)), (6, (9, 110)));
+        assert!((1..=100).all(|n| progress(xp_at(n)).0 == 0 && level(xp_at(n)) == n));
     }
 }

@@ -19,20 +19,31 @@ pub fn fetch(query: &str, shiny: Option<bool>) -> Result<String, String> {
         return Err(format!("{name} is already installed. Delete the folder to re-fetch."));
     }
 
+    let (files, is_shiny) = art(id, shiny)?;
+    if installed && !is_shiny {
+        return Err(format!("There is no shiny {name}."));
+    }
+    install(&dir, &files, is_shiny).map_err(|e| format!("Could not save {name}: {e}"))?;
+    Ok(name)
+}
+
+/// The sheets, and whether they are shiny.
+fn art(id: u32, shiny: Option<bool>) -> Result<(Files, bool), String> {
     let session = Session::open()?;
     let lucky = || std::time::UNIX_EPOCH.elapsed().is_ok_and(|d| d.subsec_micros() % SHINY_ODDS == 0);
-    let shiny_files = if shiny.unwrap_or_else(lucky) {
-        download(&session, &format!("{BASE}/{id:04}/0000/0001")).ok()
-    } else {
-        None
-    };
-    let is_shiny = shiny_files.is_some();
-    let files = match shiny_files {
-        Some(files) => files,
-        None if installed => return Err(format!("There is no shiny {name}.")),
-        None => download(&session, &format!("{BASE}/{id:04}"))?,
-    };
-    install(&dir, &files, is_shiny).map_err(|e| format!("Could not save {name}: {e}"))?;
+    if shiny.unwrap_or_else(lucky)
+        && let Ok(files) = download(&session, &format!("{BASE}/{id:04}/0000/0001"))
+    {
+        return Ok((files, true));
+    }
+    Ok((download(&session, &format!("{BASE}/{id:04}"))?, false))
+}
+
+/// Get a Pokémon ready to turn up in the wild. Returns its name.
+pub fn fetch_wild(name: &str) -> Result<String, String> {
+    let (id, name) = pokedex::lookup(name).ok_or("No such Pokémon.")?;
+    let (files, shiny) = art(id, None)?;
+    install(&sprite::wild_dir(), &files, shiny).map_err(|e| format!("Could not save {name}: {e}"))?;
     Ok(name)
 }
 

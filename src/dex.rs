@@ -1,11 +1,11 @@
-//! Windows: the Pokédex window. Shows what has been collected and fetches the rest.
+//! Windows: the Pokédex window. Shows what has been collected, and which wild one to look for.
 //! It draws only when something changes, and frees everything when closed.
 
 use crate::{
     platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, fill, new_font, pokeball_icon, with_app, write},
     pokedex,
     sprite::{self, Frame, SILHOUETTES_ACROSS, THUMB},
-    state,
+    state, wild,
 };
 use std::{cell::RefCell, collections::{HashMap, HashSet}, mem::{size_of, size_of_val, zeroed}, ptr::{null, null_mut}};
 use windows_sys::{
@@ -37,6 +37,7 @@ struct Dex {
     selected: usize,
     scroll: i32,
     note: String,
+    tracked: Option<String>,
     /// Where the mouse was last seen in the grid, as Windows packs it.
     mouse: LPARAM,
 }
@@ -53,8 +54,8 @@ thread_local!(static DEX: RefCell<Option<Dex>> = const { RefCell::new(None) });
 const ID_EDIT: i32 = 200;
 const ID_ONLY: i32 = 201;
 const HEADER: i32 = 56;
-const FOOTER: i32 = 32;
-const HINT: &str = "Click a Pok\u{e9}mon to fetch it, bring it out or send it home.";
+const FOOTER: i32 = 74;
+const HINT: &str = "Click one of yours to bring it out, or another to track it.";
 const CREDIT: &str = "Sprites: PMDCollab/SpriteCollab, CC BY-NC 4.0";
 
 /// Do not call window functions that send messages inside `f`: their handlers need the Dex too.
@@ -132,6 +133,7 @@ pub fn show(host: HWND) {
             selected: 0,
             scroll: 0,
             note: HINT.to_owned(),
+            tracked: None,
             mouse: -1,
         }));
         use_font(dpi);
@@ -157,6 +159,7 @@ pub fn refresh() {
             .map(|n| (n.clone(), Own { xp: state::load_xp(&n), shiny: state::is_shiny(&n), mega: sprite::mega_dir(&n).join("AnimData.xml").is_file() }))
             .collect();
         d.pictures.clear();
+        d.tracked = sprite::tracked();
     });
     search();
 }
@@ -227,8 +230,12 @@ fn scroll_by(px: i32) {
 }
 
 fn select(i: usize) {
-    if let Some(grid) = with_dex(|d| { let new = d.selected != i; d.selected = i; new.then_some(d.grid) }).flatten() {
-        unsafe { InvalidateRect(grid, null(), FALSE) };
+    if let Some((hwnd, grid)) = with_dex(|d| { let new = d.selected != i; d.selected = i; new.then_some((d.hwnd, d.grid)) }).flatten() {
+        unsafe {
+            InvalidateRect(grid, null(), FALSE);
+            // The footer describes it.
+            InvalidateRect(hwnd, null(), FALSE);
+        }
     }
 }
 
@@ -253,7 +260,7 @@ unsafe fn layout() {
     scroll_by(0);
 }
 
-/// Fetch it, bring it out or send it home.
+/// Bring it out, send it home, or start or stop tracking it.
 fn activate(i: usize) {
     let Some(Some((name, owned, has_shape))) = with_dex(|d| {
         let at = *d.list.get(i)?;
@@ -263,9 +270,15 @@ fn activate(i: usize) {
     let text = if owned {
         let Some(Ok(text) | Err(text)) = with_app(|a| a.toggle(&name)) else { return };
         text
+    } else if with_dex(|d| d.tracked.as_ref() == Some(&name)) == Some(true) {
+        sprite::track(None);
+        format!("You stopped tracking {name}.")
     } else if has_shape {
-        with_app(|a| a.download(&name, None, true));
-        format!("Fetching {name}\u{2026}")
+        sprite::track(Some(&name));
+        let level = state::evolves_at(&name);
+        let night = if wild::only_at_night(&name) { " It only comes out at night." } else { "" };
+        let strong = if level > 0 { format!(" It will be Lv. {level} or higher.") } else { String::new() };
+        format!("Tracking {name}: it is far more likely to turn up.{night}{strong}")
     } else {
         format!("SpriteCollab has no sprite for {name} yet.")
     };
@@ -352,7 +365,7 @@ unsafe extern "system" fn grid_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let mut ps = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
                 if w > 0 && h > 0 {
-                    let (out, busy) = with_app(|a| (a.names_out(), a.downloads.iter().map(|d| d.0.clone()).collect())).unwrap_or_default();
+                    let (out, busy) = with_app(|a| (a.names_out(), a.downloads.iter().cloned().collect())).unwrap_or_default();
                     let mem = CreateCompatibleDC(dc);
                     let (bitmap, bits) = canvas(mem, w, h);
                     let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
@@ -423,11 +436,29 @@ unsafe fn draw_frame(dc: HDC, d: &Dex, w: i32, h: i32, dpi: i32) {
         let got = d.all.iter().filter(|(id, name)| *id > 0 && real(name)).count();
         let all = d.all.iter().zip(&d.has_shape).filter(|((id, name), shape)| **shape || *id > 0 && real(name)).count();
         write(dc, &format!("{got} / {all} collected"), rect(s(386), s(12), w - s(14), s(44)), s(15), FW_SEMIBOLD, ACCENT, DT_RIGHT);
-        let foot = |left, right| rect(left, h - s(FOOTER), right, h);
+        let foot = |left, right, top, bottom| rect(left, h - s(top), right, h - s(bottom));
         let split = w - s(270);
-        write(dc, &d.note, foot(s(14), split), s(12), FW_NORMAL, TEXT, DT_LEFT);
-        write(dc, CREDIT, foot(split + s(8), w - s(14)), s(11), FW_NORMAL, DIM, DT_RIGHT);
+        if let Some((id, name)) = d.list.get(d.selected).map(|at| &d.all[*at]) {
+            for (i, text) in about(*id, name).iter().enumerate() {
+                let top = 72 - 20 * i as i32;
+                write(dc, text, foot(s(14), w - s(14), top, top - 20), s(12), FW_NORMAL, DIM, DT_LEFT);
+            }
+        }
+        write(dc, &d.note, foot(s(14), if d.note == HINT { split } else { w - s(14) }, 28, 4), s(12), FW_NORMAL, TEXT, DT_LEFT);
+        if d.note == HINT {
+            write(dc, CREDIT, foot(split + s(8), w - s(14), 28, 4), s(11), FW_NORMAL, DIM, DT_RIGHT);
+        }
     }
+}
+
+/// Two lines about a Pokémon.
+fn about(id: u32, name: &str) -> [String; 2] {
+    let Some(s) = wild::species(name) else { return [name.to_owned(), String::new()] };
+    let [hp, attack, defense, sp_attack, sp_defense, speed] = s.stats;
+    [
+        format!("#{id:04} {name}   {}   Weak to {}", s.types, s.weaknesses().join(", ")),
+        format!("HP {hp}   Attack {attack}   Defense {defense}   Sp. Atk {sp_attack}   Sp. Def {sp_defense}   Speed {speed}"),
+    ]
 }
 
 /// `px` are the pixels behind `dc`.
@@ -477,6 +508,7 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, out: &[String], busy: 
         let below = match own {
             Some(o) => format!("{}Lv. {}", if o.shiny { "\u{2605} " } else { "" }, state::level(o.xp)),
             None if busy.contains(name) => "Fetching\u{2026}".to_owned(),
+            None if d.tracked.as_ref() == Some(name) => "Tracking".to_owned(),
             None if d.has_shape[*at] => format!("#{id:04}"),
             None => "No sprite yet".to_owned(),
         };
@@ -487,7 +519,7 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, out: &[String], busy: 
                 write(dc, if mega.is_primal() { "Primal" } else { "Mega" }, corner, s(10), FW_SEMIBOLD, color, DT_RIGHT);
             }
             write(dc, name, line(39, 23), s(12), if own.is_some() { FW_SEMIBOLD } else { FW_NORMAL }, if own.is_some() { TEXT } else { DIM }, DT_CENTER);
-            write(dc, &below, line(23, 8), s(11), FW_NORMAL, if own.is_some_and(|o| o.shiny) { ACCENT } else { DIM }, DT_CENTER);
+            write(dc, &below, line(23, 8), s(11), FW_NORMAL, if own.is_some_and(|o| o.shiny) || d.tracked.as_ref() == Some(name) { ACCENT } else { DIM }, DT_CENTER);
         }
     }
 }

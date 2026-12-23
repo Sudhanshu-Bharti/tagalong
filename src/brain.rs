@@ -24,6 +24,17 @@ const MAX_WAIT: u32 = 1000;
 /// Walking speed in art pixels per second.
 const WALK: f32 = 15.0;
 
+/// Speed when it has a goal.
+const RUN: f32 = 90.0;
+
+/// xorshift32: good enough to look unplanned. The seed must not be 0.
+pub fn random(seed: &mut u32, lo: u32, hi: u32) -> u32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    lo + *seed % (hi - lo)
+}
+
 pub struct Brain {
     pub x: f32,
     /// Where the feet are.
@@ -41,6 +52,8 @@ pub struct Brain {
     xp_timer: u32,
     /// Until it can greet another pet again.
     meet_left: u32,
+    /// Where `x` should get to, running. Cleared on arrival.
+    pub goal: Option<f32>,
     name: String,
 }
 
@@ -49,7 +62,7 @@ impl Brain {
         let xp = state::load_xp(name);
         let mut b = Brain {
             x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0,
-            scale, seed: seed | 1, emote_idx: 0, n_emotes, xp, xp_timer: 0, meet_left: 5000,
+            scale, seed: seed | 1, emote_idx: 0, n_emotes, xp, xp_timer: 0, meet_left: 5000, goal: None,
             name: name.to_owned(),
         };
         b.x = b.rand(0, width.max(1.0) as u32) as f32;
@@ -63,8 +76,8 @@ impl Brain {
         self.xp_timer = 0;
     }
 
-    /// Award XP and check for level-up / evolution. Called from step() and poke().
-    fn gain_xp(&mut self, amount: u32) -> Event {
+    /// Award XP and check for level-up / evolution.
+    pub fn gain_xp(&mut self, amount: u32) -> Event {
         let old_level = state::level(self.xp);
         self.xp += amount;
         let new_level = state::level(self.xp);
@@ -102,7 +115,22 @@ impl Brain {
         // After a long wait, move as if one normal tick passed instead of teleporting.
         let s = dt.min(100) as f32 / 1000.0;
         let walk = WALK * self.scale * s;
+        if let Some(goal) = self.goal.map(|g| g.clamp(0.0, width.max(0.0))) {
+            let run = RUN * self.scale * s;
+            let pose = if goal < self.x { Pose::WalkLeft } else { Pose::WalkRight };
+            if self.pose != pose {
+                self.set(pose, 1000);
+            }
+            self.pose_left = 1000;
+            if (goal - self.x).abs() <= run {
+                (self.x, self.goal) = (goal, None);
+                self.set(Pose::Idle, 1000);
+            } else {
+                self.x += run.copysign(goal - self.x);
+            }
+        }
         match self.pose {
+            _ if self.goal.is_some() => {}
             Pose::WalkLeft => self.x -= walk,
             Pose::WalkRight => self.x += walk,
             _ => {}
@@ -128,7 +156,14 @@ impl Brain {
         event
     }
 
-    /// Clicked: cheer and earn XP.
+    /// Play one emote for a while.
+    pub fn play(&mut self, emote: usize, ms: u32) {
+        self.emote_idx = emote;
+        self.set(Pose::Emote, ms);
+    }
+
+    /// Clicked: cheer and earn XP. On Windows, battles give the XP instead.
+    #[cfg(not(windows))]
     pub fn poke(&mut self) -> Event {
         self.cheer();
         self.gain_xp(10)
@@ -210,6 +245,9 @@ impl Brain {
         if self.y != floor || self.airborne(floor) {
             return 16;
         }
+        if self.goal.is_some() {
+            return 33;
+        }
         match self.pose {
             // Until it reaches the next art pixel; waking any sooner would show nothing new.
             Pose::WalkLeft | Pose::WalkRight => {
@@ -242,12 +280,8 @@ impl Brain {
         (self.pose, self.pose_left, self.anim_ms) = (pose, ms, 0);
     }
 
-    /// xorshift32: good enough to look unplanned.
     fn rand(&mut self, lo: u32, hi: u32) -> u32 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 17;
-        self.seed ^= self.seed << 5;
-        lo + self.seed % (hi - lo)
+        random(&mut self.seed, lo, hi)
     }
 }
 
@@ -290,6 +324,17 @@ mod tests {
             }
             assert!((b.x / scale - 150.0).abs() < 2.0, "{}", b.x);
             assert!(ticks <= 160, "{ticks}");
+        }
+    }
+
+    #[test]
+    fn runs_to_a_goal_and_stops_there() {
+        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, 1);
+        for (from, goal, end) in [(0.0, 500.0, 500.0), (700.0, -50.0, 0.0), (300.0, 300.0, 300.0)] {
+            (b.x, b.goal) = (from, Some(goal));
+            let ms = (0..).step_by(33).find(|_| { b.step(33, 800.0, 1000.0); b.goal.is_none() }).unwrap();
+            assert_eq!((b.x, b.pose), (end, Pose::Idle));
+            assert!(ms < 5000);
         }
     }
 
@@ -347,7 +392,7 @@ mod tests {
         assert_eq!(b.y, 1020.0);
         settle(&mut b, 1078.0);
         assert_eq!(b.y, 1078.0);
-        b.poke();
+        b.cheer();
         let _ = b.step(16, 800.0, 1078.0);
         assert!(b.y < 1078.0);
         settle(&mut b, 1078.0);
