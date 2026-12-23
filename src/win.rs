@@ -328,7 +328,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     let current = with_app(|a| a.name.clone()).unwrap_or_default();
     unsafe {
         let root = CreatePopupMenu();
-        let split = names.len() > 25;
+        let split = names.len() > 8;
         let mut group = (String::new(), null_mut());
         for (i, name) in names.iter().enumerate() {
             let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
