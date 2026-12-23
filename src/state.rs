@@ -33,6 +33,18 @@ pub fn evolution(name: &str) -> Option<(&'static str, u16)> {
     EVOLUTIONS.iter().find(|(from, ..)| *from == name).map(|(_, to, at)| (*to, *at))
 }
 
+/// The whole line it belongs to, first form first, each with the level it takes.
+pub fn evolution_line(name: &str) -> Vec<(&str, u16)> {
+    let mut line = vec![(name, evolves_at(name))];
+    while let Some((from, ..)) = EVOLUTIONS.iter().find(|(_, to, _)| *to == line[0].0) {
+        line.insert(0, (from, evolves_at(from)));
+    }
+    while let Some(next) = evolution(line[line.len() - 1].0) {
+        line.push(next);
+    }
+    line
+}
+
 /// The level at which something evolves into this one, or 0.
 pub fn evolves_at(name: &str) -> u16 {
     EVOLUTIONS.iter().find(|(_, to, _)| *to == name).map_or(0, |e| e.2)
@@ -583,6 +595,15 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evolution_lines_are_whole_and_fit_the_pokedex() {
+        let line = [("Charmander", 0), ("Charmeleon", 16), ("Charizard", 36)];
+        assert_eq!(evolution_line("Charmander"), line);
+        assert_eq!(evolution_line("Charizard"), line);
+        assert_eq!(evolution_line("Mew"), [("Mew", 0)]);
+        assert!(EVOLUTIONS.iter().all(|e| evolution_line(e.0).len() <= 3));
+    }
 
     #[test]
     fn every_evolution_names_a_pokemon_that_can_be_fetched() {

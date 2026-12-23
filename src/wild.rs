@@ -50,19 +50,29 @@ impl Species {
         CHART.iter().map(|t| t.0).filter(|t| effect(t, self.types) > 1.0).collect()
     }
 
-    fn only_at_night(&self) -> bool {
+    /// How often a ball holds, from 0 to 1.
+    pub fn catch_chance(&self) -> f32 {
+        0.1 + 0.9 * (self.catch_rate as f32 / 255.0).sqrt()
+    }
+
+    pub fn only_at_night(&self) -> bool {
         self.types.split('/').any(|t| t == "Ghost" || t == "Dark")
     }
+}
+
+/// By Pokédex number, starting at 1.
+pub fn all_species() -> Vec<Species> {
+    SPECIES.lines().map(Species::parse).collect()
+}
+
+pub fn types() -> impl Iterator<Item = &'static str> {
+    CHART.iter().map(|t| t.0)
 }
 
 /// `None` for pets that are not Pokémon.
 pub fn species(name: &str) -> Option<Species> {
     let (id, _) = pokedex::lookup(name).filter(|p| p.1 == name)?;
     SPECIES.lines().nth(id as usize - 1).map(Species::parse)
-}
-
-pub fn only_at_night(name: &str) -> bool {
-    species(name).is_some_and(|s| s.only_at_night())
 }
 
 fn effect(attack: &str, target: &str) -> f32 {
@@ -129,9 +139,8 @@ pub fn reward(name: &str, level: u16) -> u32 {
 
 /// How many times the ball wobbles, and whether it stays shut.
 pub fn throw_ball(name: &str, seed: &mut u32) -> (u32, bool) {
-    let rate = species(name).map_or(255, |s| s.catch_rate);
-    let chance = 100.0 + 900.0 * (rate as f32 / 255.0).sqrt();
-    let caught = (random(seed, 0, 1000) as f32) < chance;
+    let chance = species(name).map_or(1.0, |s| s.catch_chance());
+    let caught = (random(seed, 0, 1000) as f32) < chance * 1000.0;
     (if caught { 3 } else { random(seed, 1, 4) }, caught)
 }
 
@@ -233,8 +242,8 @@ mod tests {
         };
         let day = seen(5, false, Some("Pikachu"));
         assert!((110..190).contains(&day.iter().filter(|n| *n == "Pikachu").count()));
-        assert!(!day.iter().any(|n| only_at_night(n) || n == "Pidgey" || n == "Charizard"));
-        assert!(seen(5, true, None).iter().any(|n| only_at_night(n)));
+        assert!(!day.iter().any(|n| species(n).unwrap().only_at_night() || n == "Pidgey" || n == "Charizard"));
+        assert!(seen(5, true, None).iter().any(|n| species(n).unwrap().only_at_night()));
         assert!(!seen(5, false, Some("Gastly")).iter().any(|n| n == "Gastly"));
         assert!(seen(50, false, None).iter().any(|n| state::evolves_at(n) > 30));
     }

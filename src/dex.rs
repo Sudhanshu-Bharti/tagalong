@@ -1,13 +1,14 @@
 //! Windows: the Pokédex window. Shows what has been collected, and which wild one to look for.
-//! It draws only when something changes, and frees everything when closed.
+//! It draws only what changes, and frees everything when closed.
 
 use crate::{
-    platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, fill, new_font, pokeball_icon, with_app, write},
+    platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, fill, new_font, pokeball_icon, wide, with_app, write},
     pokedex,
-    sprite::{self, Frame, SILHOUETTES_ACROSS, THUMB},
-    state, wild,
+    sprite::{self, Anim, Frame, SILHOUETTES_ACROSS, THUMB},
+    state,
+    wild::{self, Species},
 };
-use std::{cell::RefCell, collections::{HashMap, HashSet}, mem::{size_of, size_of_val, zeroed}, ptr::{null, null_mut}};
+use std::{cell::RefCell, cmp::Reverse, collections::HashMap, mem::{size_of, size_of_val, zeroed}, ptr::{null, null_mut}, time::{Instant, SystemTime}};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -22,24 +23,35 @@ struct Dex {
     hwnd: HWND,
     grid: HWND,
     edit: HWND,
-    only: HWND,
+    /// One for each of `FILTERS`.
+    buttons: [HWND; 4],
+    /// Brings the shown one out, sends it home or tracks it.
+    action: HWND,
     font: HFONT,
     /// Number and name. Pets the user made themselves come first, as number 0.
     all: Vec<(u32, String)>,
-    /// Which of `all` match the search.
+    species: Vec<Species>,
+    /// Which of `all` match the search and the filters.
     list: Vec<usize>,
+    /// The choice in each of the filter menus.
+    filter: [usize; 4],
     own: HashMap<String, Own>,
-    /// Loaded the first time each one scrolls into view.
+    /// The pets on the taskbar.
+    out: Vec<String>,
+    /// Loaded the first time each one is drawn, by folder.
     pictures: HashMap<String, Option<Frame>>,
     shapes: Frame,
     has_shape: Vec<bool>,
-    collected_only: bool,
-    selected: usize,
+    /// The one in the panel on the right, as a place in `all`.
+    shown: usize,
+    /// Everything it can do, one after the other. Only for collected ones.
+    show_reel: Option<Anim>,
+    started: Instant,
+    /// Pictures around the grid that lead to a Pokémon when clicked.
+    links: Vec<(RECT, usize)>,
     scroll: i32,
     note: String,
     tracked: Option<String>,
-    /// Where the mouse was last seen in the grid, as Windows packs it.
-    mouse: LPARAM,
 }
 
 struct Own {
@@ -47,16 +59,83 @@ struct Own {
     shiny: bool,
     /// Has been in its Mega form.
     mega: bool,
+    since: SystemTime,
 }
 
 thread_local!(static DEX: RefCell<Option<Dex>> = const { RefCell::new(None) });
 
 const ID_EDIT: i32 = 200;
-const ID_ONLY: i32 = 201;
+const ID_ACTION: i32 = 201;
+/// The first of the four filter buttons.
+const ID_FILTER: i32 = 210;
+/// Read the collection and the party again.
+const WM_RELOAD: u32 = WM_APP;
+
 const HEADER: i32 = 56;
-const FOOTER: i32 = 74;
-const HINT: &str = "Click one of yours to bring it out, or another to track it.";
+const PARTY_ROW: i32 = 58;
+const FOOTER: i32 = 30;
+const SIDE: i32 = 268;
+const HINT: &str = "Double-click a Pok\u{e9}mon to bring it out or track it.";
 const CREDIT: &str = "Sprites: PMDCollab/SpriteCollab, CC BY-NC 4.0";
+
+// Places in `Dex::filter`. The first choice of each filter leaves everything in.
+const SHOW: usize = 0;
+const TYPE: usize = 1;
+const REGION: usize = 2;
+const SORT: usize = 3;
+
+/// Each with its last Pokédex number.
+const REGIONS: [(&str, u32); 9] = [
+    ("Kanto", 151), ("Johto", 251), ("Hoenn", 386), ("Sinnoh", 493), ("Unova", 649),
+    ("Kalos", 721), ("Alola", 809), ("Galar", 905), ("Paldea", 1025),
+];
+
+/// The choices in one of the filter menus.
+fn choices(filter: usize) -> Vec<&'static str> {
+    match filter {
+        SHOW => vec!["All Pok\u{e9}mon", "Collected", "Not collected", "Shiny", "Can go Mega"],
+        TYPE => ["Any type"].into_iter().chain(wild::types()).collect(),
+        REGION => ["All regions"].into_iter().chain(REGIONS.iter().map(|r| r.0)).collect(),
+        _ => vec!["By number", "By level", "By newest"],
+    }
+}
+
+fn in_region(choice: usize, id: u32) -> bool {
+    choice == 0 || id > 0 && REGIONS.iter().position(|r| id <= r.1) == Some(choice - 1)
+}
+
+/// Whether one Pokémon passes the filters. The search box comes on top of this.
+fn passes(filter: &[usize; 4], id: u32, name: &str, species: Option<&Species>, own: Option<&Own>) -> bool {
+    let show = match filter[SHOW] {
+        1 => own.is_some(),
+        2 => own.is_none(),
+        3 => own.is_some_and(|o| o.shiny),
+        4 => state::mega(name).is_some(),
+        _ => true,
+    };
+    let kind = filter[TYPE] == 0
+        || species.is_some_and(|s| s.types.split('/').any(|t| wild::types().nth(filter[TYPE] - 1) == Some(t)));
+    show && kind && in_region(filter[REGION], id)
+}
+
+impl Dex {
+    fn species(&self, at: usize) -> Option<&Species> {
+        self.species.get((self.all[at].0 as usize).checked_sub(1)?)
+    }
+
+    /// Draw a small picture of a Pokémon, or its silhouette if it is not collected.
+    fn picture(&mut self, at: usize, px: &mut [u32], size: (i32, i32), corner: (i32, i32), zoom: i32) {
+        let (id, name) = &self.all[at];
+        if self.own.contains_key(name) {
+            let art = self.pictures.entry(name.clone()).or_insert_with(|| sprite::thumb(&sprite::packs_dir().join(name)).ok());
+            if let Some(f) = art {
+                stamp(px, size, corner, zoom, THUMB, f.px.iter().copied());
+            }
+        } else if self.has_shape[at] {
+            stamp(px, size, corner, zoom, THUMB, shadow(&self.shapes, *id));
+        }
+    }
+}
 
 /// Do not call window functions that send messages inside `f`: their handlers need the Dex too.
 fn with_dex<R>(f: impl FnOnce(&mut Dex) -> R) -> Option<R> {
@@ -83,7 +162,7 @@ pub fn show(host: HWND) {
                 (w!("tagalong_grid"), grid_wndproc, null_mut()),
             ] {
                 RegisterClassW(&WNDCLASSW {
-                    style: CS_HREDRAW | CS_VREDRAW,
+                    style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                     lpfnWndProc: Some(proc),
                     hInstance: inst,
                     hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -94,12 +173,14 @@ pub fn show(host: HWND) {
             }
         });
         let dpi = GetDpiForWindow(host) as i32;
-        let (tw, th) = tile(dpi);
-        let mut r = RECT { left: 0, top: 0, right: tw * 6 + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi as u32), bottom: th * 9 / 2 + (HEADER + FOOTER) * dpi / 96 };
+        let mut r = RECT { left: 0, top: 0, right: tile(dpi).0 * 6 + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi as u32) + SIDE * dpi / 96, bottom: 690 * dpi / 96 };
         AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW, dpi as u32);
+        let mut screen: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut screen).cast(), 0);
+        let height = (r.bottom - r.top).min(screen.bottom - screen.top);
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW, w!("tagalong_dex"), w!("Pok\u{e9}dex"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, host, null_mut(), inst, null(),
+            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, height, host, null_mut(), inst, null(),
         );
         if hwnd.is_null() {
             return;
@@ -110,8 +191,9 @@ pub fn show(host: HWND) {
             0, class, text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, 0, 0, 0, 0, hwnd, id as _, inst, null(),
         );
         let edit = child(w!("EDIT"), w!(""), ES_AUTOHSCROLL as u32, ID_EDIT);
-        let only = child(w!("BUTTON"), w!("Collected only"), BS_OWNERDRAW as u32, ID_ONLY);
+        let buttons = std::array::from_fn(|i| child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_FILTER + i as i32));
         let grid = child(w!("tagalong_grid"), w!("Pok\u{e9}mon"), WS_VSCROLL, 0);
+        let action = child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_ACTION);
         SetWindowTheme(grid, w!("DarkMode_Explorer"), null());
 
         let shapes = sprite::silhouettes();
@@ -121,23 +203,29 @@ pub fn show(host: HWND) {
             .collect();
         all.extend(pokedex::search(""));
         let has_shape = all.iter().map(|(id, _)| *id > 0 && shape(&shapes, *id).any(|solid| solid)).collect();
-        with_app(|a| a.save_xp());
         DEX.set(Some(Dex {
-            hwnd, grid, edit, only,
+            hwnd, grid, edit, buttons, action,
             font: null_mut(),
+            species: wild::all_species(),
             list: Vec::new(),
+            filter: [0; 4],
             own: HashMap::new(),
+            out: Vec::new(),
             pictures: HashMap::new(),
             all, shapes, has_shape,
-            collected_only: false,
-            selected: 0,
+            shown: 0,
+            show_reel: None,
+            started: Instant::now(),
+            links: Vec::new(),
             scroll: 0,
             note: HINT.to_owned(),
             tracked: None,
-            mouse: -1,
         }));
         use_font(dpi);
-        refresh();
+        reload();
+        // Start with a pet that is out.
+        let first = with_dex(|d| d.all.iter().position(|(_, n)| d.out.first() == Some(n)));
+        look_at(first.flatten().unwrap_or(0));
         layout();
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -152,35 +240,127 @@ pub fn tell(text: &str) -> bool {
     open
 }
 
-/// The collection or the party changed.
+/// The collection or the party changed. Safe to call while the party is in use.
 pub fn refresh() {
-    with_dex(|d| {
+    let hwnd = window();
+    if !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, WM_RELOAD, 0, 0) };
+    }
+}
+
+fn reload() {
+    let out = with_app(|a| {
+        a.save_xp();
+        a.names_out()
+    }).unwrap_or_default();
+    let Some(shown) = with_dex(|d| {
+        d.out = out;
         d.own = sprite::names().into_iter()
-            .map(|n| (n.clone(), Own { xp: state::load_xp(&n), shiny: state::is_shiny(&n), mega: sprite::mega_dir(&n).join("AnimData.xml").is_file() }))
+            .map(|n| {
+                let since = std::fs::metadata(sprite::packs_dir().join(&n)).and_then(|m| m.created());
+                let own = Own {
+                    xp: state::load_xp(&n),
+                    shiny: state::is_shiny(&n),
+                    mega: sprite::mega_dir(&n).join("AnimData.xml").is_file(),
+                    since: since.unwrap_or(SystemTime::UNIX_EPOCH),
+                };
+                (n, own)
+            })
             .collect();
         d.pictures.clear();
         d.tracked = sprite::tracked();
-    });
+        d.shown
+    }) else { return };
+    look_at(shown);
     search();
 }
 
-/// Apply the search box and the filter.
+/// Apply the search box and the filters.
 fn search() {
-    let Some(edit) = with_dex(|d| d.edit) else { return };
-    let mut buf = [0u16; 64];
-    let len = unsafe { GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) };
-    let query = String::from_utf16_lossy(&buf[..len as usize]).trim().to_lowercase();
+    let Some((edit, buttons, filter)) = with_dex(|d| (d.edit, d.buttons, d.filter)) else { return };
+    let query = text_of(edit).trim().to_lowercase();
     with_dex(|d| {
         d.list = (0..d.all.len())
-            .filter(|i| {
-                let (id, name) = &d.all[*i];
+            .filter(|&i| {
+                let (id, name) = &d.all[i];
                 (name.to_lowercase().contains(&query) || id.to_string() == query)
-                    && (!d.collected_only || d.own.contains_key(name))
+                    && passes(&d.filter, *id, name, d.species(i), d.own.get(name))
             })
             .collect();
-        d.selected = d.selected.min(d.list.len().saturating_sub(1));
+        let (all, own) = (&d.all, &d.own);
+        let of = |i: &usize| own.get(&all[*i].1);
+        match d.filter[SORT] {
+            1 => d.list.sort_by_key(|i| Reverse(of(i).map(|o| o.xp))),
+            2 => d.list.sort_by_key(|i| Reverse(of(i).map(|o| o.since))),
+            _ => {}
+        }
     });
+    for (i, button) in buttons.into_iter().enumerate() {
+        unsafe { SetWindowTextW(button, wide(choices(i)[filter[i]]).as_ptr()) };
+    }
     scroll_to(|d| d.scroll);
+}
+
+/// The user changed the search or a filter: start again from the top.
+fn search_anew() {
+    with_dex(|d| d.scroll = 0);
+    search();
+    if let Some(Some(first)) = with_dex(|d| (!d.list.contains(&d.shown)).then(|| d.list.first().copied()).flatten()) {
+        look_at(first);
+    }
+}
+
+fn text_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Show one in the panel.
+fn look_at(at: usize) {
+    let Some((hwnd, grid, button, action)) = with_dex(|d| {
+        d.shown = at;
+        d.started = Instant::now();
+        let name = &d.all[at].1;
+        let owned = d.own.contains_key(name);
+        d.show_reel = owned.then(|| sprite::load_dir(&sprite::packs_dir().join(name), 1).ok()).flatten().map(|pet| {
+            let [_, walk, idle, _] = pet.anims;
+            // Stand for about two seconds between tricks.
+            let once: u32 = idle.frames.iter().map(|f| f.1).sum();
+            let stand = || idle.frames.iter().cycle().take(idle.frames.len() * (2000 / once.max(1)).max(1) as usize).cloned();
+            let frames = [walk].iter().chain(&pet.emotes).flat_map(|trick| stand().chain(trick.frames.iter().cloned())).collect();
+            Anim { frames }
+        });
+        let action = match owned {
+            true if d.out.contains(name) => "Send home",
+            true => "Bring out",
+            _ if d.tracked.as_ref() == Some(name) => "Stop tracking",
+            _ if d.has_shape[at] => "Track",
+            _ => "No sprite yet",
+        };
+        (d.hwnd, d.grid, d.action, action)
+    }) else { return };
+    unsafe {
+        SetWindowTextW(button, wide(action).as_ptr());
+        InvalidateRect(button, null(), FALSE);
+        InvalidateRect(grid, null(), FALSE);
+        InvalidateRect(hwnd, null(), FALSE);
+        SetTimer(hwnd, 1, 10, None);
+    }
+}
+
+/// Scroll the shown one into view.
+fn reveal() {
+    let Some(grid) = with_dex(|d| d.grid) else { return };
+    let (w, h, dpi) = client(grid);
+    let th = tile(dpi).1;
+    scroll_to(|d| match d.list.iter().position(|at| *at == d.shown) {
+        Some(i) => {
+            let top = i as i32 / columns(w, dpi) * th;
+            d.scroll.min(top).max(top + th - h)
+        }
+        None => d.scroll,
+    });
 }
 
 fn tile(dpi: i32) -> (i32, i32) {
@@ -229,16 +409,6 @@ fn scroll_by(px: i32) {
     scroll_to(|d| d.scroll + px);
 }
 
-fn select(i: usize) {
-    if let Some((hwnd, grid)) = with_dex(|d| { let new = d.selected != i; d.selected = i; new.then_some((d.hwnd, d.grid)) }).flatten() {
-        unsafe {
-            InvalidateRect(grid, null(), FALSE);
-            // The footer describes it.
-            InvalidateRect(hwnd, null(), FALSE);
-        }
-    }
-}
-
 unsafe fn use_font(dpi: i32) {
     unsafe {
         let font = new_font(15 * dpi / 96, FW_NORMAL);
@@ -249,23 +419,27 @@ unsafe fn use_font(dpi: i32) {
 }
 
 unsafe fn layout() {
-    let Some((hwnd, grid, edit, only)) = with_dex(|d| (d.hwnd, d.grid, d.edit, d.only)) else { return };
+    let Some((hwnd, grid, edit, buttons, action)) = with_dex(|d| (d.hwnd, d.grid, d.edit, d.buttons, d.action)) else { return };
     let (w, h, dpi) = client(hwnd);
     let s = |n: i32| n * dpi / 96;
+    let (top, bottom) = (s(HEADER + PARTY_ROW), h - s(FOOTER));
     unsafe {
         MoveWindow(edit, s(76), s(18), s(166), s(22), TRUE);
-        MoveWindow(only, s(262), s(12), s(116), s(32), TRUE);
-        MoveWindow(grid, 0, s(HEADER), w, (h - s(HEADER + FOOTER)).max(0), TRUE);
+        for (i, button) in buttons.into_iter().enumerate() {
+            MoveWindow(button, s(262 + 122 * i as i32), s(12), s(114), s(32), TRUE);
+        }
+        MoveWindow(grid, 0, top, (w - s(SIDE)).max(0), (bottom - top).max(0), TRUE);
+        MoveWindow(action, w - s(SIDE - 14), bottom - s(44), s(SIDE - 28), s(34), TRUE);
     }
     scroll_by(0);
 }
 
-/// Bring it out, send it home, or start or stop tracking it.
-fn activate(i: usize) {
-    let Some(Some((name, owned, has_shape))) = with_dex(|d| {
-        let at = *d.list.get(i)?;
-        let name = d.all[at].1.clone();
-        Some((name.clone(), d.own.contains_key(&name), d.has_shape[at]))
+/// Bring the shown one out, send it home, or start or stop tracking it.
+fn activate() {
+    let Some((name, owned, has_shape, night)) = with_dex(|d| {
+        let name = d.all[d.shown].1.clone();
+        let night = d.species(d.shown).is_some_and(|s| s.only_at_night());
+        (name.clone(), d.own.contains_key(&name), d.has_shape[d.shown], night)
     }) else { return };
     let text = if owned {
         let Some(Ok(text) | Err(text)) = with_app(|a| a.toggle(&name)) else { return };
@@ -275,37 +449,90 @@ fn activate(i: usize) {
         format!("You stopped tracking {name}.")
     } else if has_shape {
         sprite::track(Some(&name));
-        let level = state::evolves_at(&name);
-        let night = if wild::only_at_night(&name) { " It only comes out at night." } else { "" };
-        let strong = if level > 0 { format!(" It will be Lv. {level} or higher.") } else { String::new() };
-        format!("Tracking {name}: it is far more likely to turn up.{night}{strong}")
+        format!("Tracking {name}: about half of the wild Pok\u{e9}mon will be this one{}.", if night { ", at night" } else { "" })
     } else {
         format!("SpriteCollab has no sprite for {name} yet.")
     };
     tell(&text);
 }
 
+/// Let the user choose from one of the filter menus.
+unsafe fn choose(filter: usize) {
+    let Some((hwnd, button, now)) = with_dex(|d| (d.hwnd, d.buttons[filter], d.filter[filter])) else { return };
+    unsafe {
+        let menu = CreatePopupMenu();
+        for (i, choice) in choices(filter).into_iter().enumerate() {
+            AppendMenuW(menu, MF_STRING | if i == now { MF_CHECKED } else { 0 }, i + 1, wide(choice).as_ptr());
+        }
+        let mut r = zeroed();
+        GetWindowRect(button, &mut r);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD, r.left, r.bottom, 0, hwnd, null()) as usize;
+        DestroyMenu(menu);
+        if picked > 0 {
+            with_dex(|d| d.filter[filter] = picked - 1);
+            search_anew();
+        }
+    }
+}
+
+/// The Pokémon whose picture around the grid is at this point.
+fn link(p: POINT) -> Option<usize> {
+    with_dex(|d| d.links.iter().find(|(r, _)| unsafe { PtInRect(r, p) } != 0).map(|l| l.1)).flatten()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_COMMAND => match ((wp & 0xffff) as i32, (wp >> 16) as u32) {
-                (ID_EDIT, EN_CHANGE) => {
-                    with_dex(|d| (d.selected, d.scroll) = (0, 0));
-                    search();
+                (ID_EDIT, EN_CHANGE) => search_anew(),
+                (ID_ACTION, BN_CLICKED) => activate(),
+                (id @ ID_FILTER..=213, BN_CLICKED) => choose((id - ID_FILTER) as usize),
+                (IDOK, _) => {
+                    let focus = GetFocus();
+                    if GetDlgCtrlID(focus) >= ID_FILTER {
+                        SendMessageW(focus, BM_CLICK, 0, 0);
+                    } else if with_dex(|d| !d.list.is_empty()) == Some(true) {
+                        activate();
+                    }
                 }
-                (ID_ONLY, BN_CLICKED) => {
-                    with_dex(|d| { d.collected_only = !d.collected_only; (d.selected, d.scroll) = (0, 0); });
-                    InvalidateRect(lp as HWND, null(), FALSE);
-                    search();
-                }
-                (IDOK, _) => if let Some(i) = with_dex(|d| d.selected) { activate(i) },
                 (IDCANCEL, _) => { DestroyWindow(hwnd); }
                 _ => {}
             },
+            WM_RELOAD => reload(),
+            // Levels may have changed since it was last looked at.
+            WM_ACTIVATE => if wp & 0xffff != 0 { refresh() },
+            WM_TIMER => {
+                let next = with_dex(|d| {
+                    let reel = d.show_reel.as_ref().filter(|r| r.frames.len() > 1)?;
+                    Some(reel.at(d.started.elapsed().as_millis() as u32).1)
+                }).flatten();
+                match next {
+                    Some(_) if IsIconic(hwnd) != 0 => { SetTimer(hwnd, 1, 1000, None); }
+                    Some(ms) => {
+                        let (w, h, dpi) = client(hwnd);
+                        let dc = GetDC(hwnd);
+                        with_dex(|d| draw_art(dc, d, art_box(w, h, dpi), dpi));
+                        ReleaseDC(hwnd, dc);
+                        SetTimer(hwnd, 1, ms.max(10), None);
+                    }
+                    None => { KillTimer(hwnd, 1); }
+                }
+            }
+            WM_LBUTTONDOWN => if let Some(at) = link(POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 }) {
+                look_at(at);
+                reveal();
+            },
+            WM_SETCURSOR if wp as HWND == hwnd && lp as u32 & 0xffff == HTCLIENT => {
+                let mut p = zeroed();
+                GetCursorPos(&mut p);
+                ScreenToClient(hwnd, &mut p);
+                SetCursor(LoadCursorW(null_mut(), if link(p).is_some() { IDC_HAND } else { IDC_ARROW }));
+                return 1;
+            }
             WM_SIZE => layout(),
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(hwnd) as i32;
-                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 320 * dpi / 96 };
+                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 780 * dpi / 96, y: 420 * dpi / 96 };
             }
             WM_DPICHANGED => {
                 let r = &*(lp as *const RECT);
@@ -323,20 +550,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DRAWITEM => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
-                let on = with_dex(|d| d.collected_only).unwrap_or(false);
+                let filter = (item.CtlID as i32 - ID_FILTER) as usize;
+                let size = |n: i32| n * GetDpiForWindow(hwnd) as i32 / 96;
+                let text = text_of(item.hwndItem);
+                // The main button, and filters that leave something out, stand out.
+                let on = match with_dex(|d| d.filter.get(filter).copied()).flatten() {
+                    Some(choice) => choice > 0,
+                    None => text != "No sprite yet",
+                };
+                let (back, front) = if on { (ACCENT, BACK) } else { (PANEL, TEXT) };
                 let mut r = item.rcItem;
-                fill(item.hDC, r, if item.itemState & ODS_FOCUS != 0 { TEXT } else { PANEL });
+                fill(item.hDC, r, if item.itemState & ODS_FOCUS != 0 { TEXT } else { back });
                 InflateRect(&mut r, -2, -2);
-                fill(item.hDC, r, if on { ACCENT } else { PANEL });
-                let size = 13 * GetDpiForWindow(hwnd) as i32 / 96;
-                write(item.hDC, "Collected only", r, size, FW_NORMAL, if on { BACK } else { TEXT }, DT_CENTER);
+                fill(item.hDC, r, back);
+                if filter < 4 {
+                    r.left += size(8);
+                    r.right -= size(8);
+                    write(item.hDC, "\u{25be}", r, size(13), FW_NORMAL, front, DT_RIGHT);
+                    r.right -= size(12);
+                    write(item.hDC, &text, r, size(13), FW_NORMAL, front, DT_LEFT);
+                } else {
+                    write(item.hDC, &text, r, size(14), FW_SEMIBOLD, front, DT_CENTER);
+                }
                 return 1;
             }
             WM_PAINT => {
                 let mut ps = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
                 let (w, h, dpi) = client(hwnd);
-                with_dex(|d| draw_frame(dc, d, w, h, dpi));
+                if w > 0 && h > 0 {
+                    let mem = CreateCompatibleDC(dc);
+                    let (bitmap, bits) = canvas(mem, w, h);
+                    let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
+                    with_dex(|d| draw_frame(mem, px, d, w, h, dpi));
+                    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                    DeleteDC(mem);
+                    DeleteObject(bitmap);
+                }
                 EndPaint(hwnd, &ps);
             }
             WM_ERASEBKGND => return 1,
@@ -358,18 +608,17 @@ unsafe extern "system" fn grid_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         let hit = || {
             let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
             let i = with_dex(|d| (y + d.scroll) / th * columns(w, dpi) + x / tw)?;
-            (x >= 0 && x / tw < columns(w, dpi) && with_dex(|d| (i as usize) < d.list.len())?).then_some(i as usize)
+            (x >= 0 && x / tw < columns(w, dpi)).then(|| with_dex(|d| d.list.get(i as usize).copied())).flatten().flatten()
         };
         match msg {
             WM_PAINT => {
                 let mut ps = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
                 if w > 0 && h > 0 {
-                    let (out, busy) = with_app(|a| (a.names_out(), a.downloads.iter().cloned().collect())).unwrap_or_default();
                     let mem = CreateCompatibleDC(dc);
                     let (bitmap, bits) = canvas(mem, w, h);
                     let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
-                    with_dex(|d| draw_grid(mem, px, d, &out, &busy, GetFocus() == hwnd, w, h, dpi));
+                    with_dex(|d| draw_grid(mem, px, d, GetFocus() == hwnd, w, h, dpi));
                     BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
                     DeleteDC(mem);
                     DeleteObject(bitmap);
@@ -377,14 +626,16 @@ unsafe extern "system" fn grid_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 EndPaint(hwnd, &ps);
             }
             WM_ERASEBKGND => return 1,
-            // Windows also sends this when the mouse is still, which would undo a choice made by keyboard.
-            WM_MOUSEMOVE => if with_dex(|d| std::mem::replace(&mut d.mouse, lp) != lp) == Some(true) && let Some(i) = hit() { select(i) },
-            WM_LBUTTONDOWN => { SetFocus(hwnd); }
-            WM_LBUTTONUP => if let Some(i) = hit() { activate(i) },
-            WM_SETFOCUS | WM_KILLFOCUS => { InvalidateRect(hwnd, null(), FALSE); }
+            WM_LBUTTONDOWN => {
+                SetFocus(hwnd);
+                if let Some(at) = hit() { look_at(at) }
+            }
+            // The first click of the two has chosen it.
+            WM_LBUTTONDBLCLK => if hit().is_some() { activate() },
+                        WM_SETFOCUS | WM_KILLFOCUS => { InvalidateRect(hwnd, null(), FALSE); }
             WM_GETDLGCODE => return DLGC_WANTARROWS as LRESULT,
             WM_KEYDOWN => {
-                let Some((at, count)) = with_dex(|d| (d.selected as i32, d.list.len() as i32)) else { return 0 };
+                let Some((at, count)) = with_dex(|d| (d.list.iter().position(|at| *at == d.shown).map_or(-1, |i| i as i32), d.list.len() as i32)) else { return 0 };
                 let cols = columns(w, dpi);
                 let to = match wp as u16 {
                     VK_LEFT => at - 1,
@@ -395,15 +646,13 @@ unsafe extern "system" fn grid_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     VK_NEXT => at + (h / th).max(1) * cols,
                     VK_HOME => 0,
                     VK_END => count - 1,
-                    VK_SPACE => { activate(at as usize); return 0; }
+                    VK_SPACE => { activate(); return 0; }
                     _ => return 0,
                 };
-                select(to.clamp(0, (count - 1).max(0)) as usize);
-                // Bring the row into view.
-                scroll_to(|d| {
-                    let top = d.selected as i32 / cols * th;
-                    d.scroll.min(top).max(top + th - h)
-                });
+                if let Some(Some(at)) = with_dex(|d| d.list.get(to.clamp(0, (count - 1).max(0)) as usize).copied()) {
+                    look_at(at);
+                    reveal();
+                }
             }
             WM_VSCROLL => match (wp & 0xffff) as i32 {
                 SB_LINEUP => scroll_by(-th / 2),
@@ -423,91 +672,258 @@ unsafe extern "system" fn grid_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-/// Everything around the grid.
-unsafe fn draw_frame(dc: HDC, d: &Dex, w: i32, h: i32, dpi: i32) {
+/// The panel on the right, above its button.
+fn panel_box(w: i32, h: i32, dpi: i32) -> RECT {
+    let s = |n: i32| n * dpi / 96;
+    RECT { left: w - s(SIDE - 14), top: s(HEADER + PARTY_ROW), right: w - s(14), bottom: h - s(FOOTER + 52) }
+}
+
+/// The large picture at the top of the panel takes the height that the rest leaves free.
+fn art_box(w: i32, h: i32, dpi: i32) -> RECT {
+    let r = panel_box(w, h, dpi);
+    RECT { bottom: r.top + (r.bottom - r.top - 366 * dpi / 96).clamp(80 * dpi / 96, 200 * dpi / 96), ..r }
+}
+
+/// The large picture. It moves, so this is drawn apart from the rest.
+unsafe fn draw_art(dc: HDC, d: &Dex, r: RECT, dpi: i32) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    unsafe {
+        let mem = CreateCompatibleDC(dc);
+        let (bitmap, bits) = canvas(mem, w, h);
+        fill(mem, RECT { left: 0, top: 0, right: w, bottom: h }, BACK);
+        GdiFlush();
+        let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
+        // `tall` is how much of the picture has to fit.
+        let mut place = |fw: usize, fh: usize, tall: usize, art: &mut dyn Iterator<Item = u32>| {
+            let (fw, fh) = (fw as i32, fh as i32);
+            let zoom = (h / tall.max(1) as i32).clamp(1, zoom(dpi) * 2);
+            stamp(px, (w, h), ((w - fw * zoom) / 2, h - fh * zoom), zoom, fw as usize, art);
+        };
+        if let Some(reel) = &d.show_reel {
+            let f = &reel.frames[reel.at(d.started.elapsed().as_millis() as u32).0].0;
+            // Room for the first one, where it just stands, and some more for jumping.
+            let stand = &reel.frames[0].0;
+            let above = stand.px.iter().position(|p| *p != 0).unwrap_or(0) / stand.w;
+            place(f.w, f.h, (stand.h - above) * 5 / 4, &mut f.px.iter().copied());
+        } else if d.has_shape[d.shown] {
+            place(THUMB, THUMB, THUMB, &mut shadow(&d.shapes, d.all[d.shown].0));
+        }
+        BitBlt(dc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+        DeleteDC(mem);
+        DeleteObject(bitmap);
+    }
+}
+
+/// Everything around the grid. `px` are the pixels behind `dc`.
+unsafe fn draw_frame(dc: HDC, px: &mut [u32], d: &mut Dex, w: i32, h: i32, dpi: i32) {
     let s = |n: i32| n * dpi / 96;
     let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+    let small = (zoom(dpi) / 2).max(1);
+    // Pictures come last, once Windows has finished the rest.
+    let mut pictures: Vec<(usize, i32, i32)> = Vec::new();
+    d.links.clear();
     unsafe {
-        fill(dc, rect(0, 0, w, s(HEADER)), BACK);
-        fill(dc, rect(0, h - s(FOOTER), w, h), BACK);
+        fill(dc, rect(0, 0, w, h), BACK);
         fill(dc, rect(s(14), s(12), s(250), s(44)), PANEL);
         write(dc, "Search", rect(s(24), s(12), s(76), s(44)), s(13), FW_NORMAL, DIM, DT_LEFT);
-        let real = |name: &String| d.own.contains_key(name);
-        let got = d.all.iter().filter(|(id, name)| *id > 0 && real(name)).count();
-        let all = d.all.iter().zip(&d.has_shape).filter(|((id, name), shape)| **shape || *id > 0 && real(name)).count();
-        write(dc, &format!("{got} / {all} collected"), rect(s(386), s(12), w - s(14), s(44)), s(15), FW_SEMIBOLD, ACCENT, DT_RIGHT);
-        let foot = |left, right, top, bottom| rect(left, h - s(top), right, h - s(bottom));
-        let split = w - s(270);
-        if let Some((id, name)) = d.list.get(d.selected).map(|at| &d.all[*at]) {
-            for (i, text) in about(*id, name).iter().enumerate() {
-                let top = 72 - 20 * i as i32;
-                write(dc, text, foot(s(14), w - s(14), top, top - 20), s(12), FW_NORMAL, DIM, DT_LEFT);
+
+        // The party, then how the collection is going.
+        let slot = ((w - s(14 + 150)) / sprite::PARTY as i32).min(s(130));
+        for i in 0..sprite::PARTY {
+            let left = s(14) + slot * i as i32;
+            let r = rect(left, s(HEADER), left + slot - s(6), s(HEADER + PARTY_ROW - 8));
+            fill(dc, r, PANEL);
+            let Some(at) = d.out.get(i).and_then(|name| d.all.iter().position(|(_, n)| n == name)) else {
+                write(dc, "Empty", r, s(11), FW_NORMAL, DIM, DT_CENTER);
+                continue;
+            };
+            let name = &d.all[at].1;
+            pictures.push((at, r.left + s(2), r.bottom - s(4) - THUMB as i32 * small));
+            let text = r.left + s(4) + THUMB as i32 * small;
+            write(dc, name, rect(text, r.top + s(7), r.right - s(2), r.top + s(25)), s(11), FW_SEMIBOLD, TEXT, DT_LEFT);
+            let level = d.own.get(name).map_or(1, |o| state::level(o.xp));
+            write(dc, &format!("Lv. {level}"), rect(text, r.top + s(25), r.right - s(2), r.top + s(41)), s(11), FW_NORMAL, DIM, DT_LEFT);
+            d.links.push((r, at));
+        }
+        let region = d.filter[REGION];
+        let of_region = || d.all.iter().zip(&d.has_shape).filter(|((id, _), _)| *id > 0 && in_region(region, *id));
+        let got = of_region().filter(|((_, name), _)| d.own.contains_key(name)).count();
+        let all = of_region().filter(|((_, name), shape)| **shape || d.own.contains_key(name)).count();
+        let place = if region > 0 { REGIONS[region - 1].0 } else { "collected" };
+        let right = |top, bottom| rect(w - s(14 + 144), s(HEADER + top), w - s(14), s(HEADER + bottom));
+        write(dc, &format!("{got} / {all} {place}"), right(4, 26), s(15), FW_SEMIBOLD, ACCENT, DT_RIGHT);
+        if let Some(at) = d.tracked.as_ref().and_then(|name| d.all.iter().position(|(_, n)| n == name)) {
+            write(dc, &format!("Tracking {}", d.all[at].1), right(26, 44), s(12), FW_NORMAL, TEXT, DT_RIGHT);
+            d.links.push((right(26, 44), at));
+        }
+
+        draw_panel(dc, d, &mut pictures, w, h, dpi);
+
+        let split = if d.note == HINT { w - s(290) } else { w - s(14) };
+        write(dc, &d.note, rect(s(14), h - s(FOOTER), split, h), s(12), FW_NORMAL, TEXT, DT_LEFT);
+        if d.note == HINT {
+            write(dc, CREDIT, rect(split, h - s(FOOTER), w - s(14), h), s(11), FW_NORMAL, DIM, DT_RIGHT);
+        }
+        GdiFlush();
+        for (at, left, top) in pictures {
+            d.picture(at, px, (w, h), (left, top), small);
+        }
+        draw_art(dc, d, art_box(w, h, dpi), dpi);
+    }
+}
+
+/// All about the shown one, below its large picture. In a low window, the last parts are left out.
+unsafe fn draw_panel(dc: HDC, d: &mut Dex, pictures: &mut Vec<(usize, i32, i32)>, w: i32, h: i32, dpi: i32) {
+    let s = |n: i32| n * dpi / 96;
+    let panel = panel_box(w, h, dpi);
+    let (left, right) = (panel.left, panel.right);
+    let mut y = art_box(w, h, dpi).bottom + s(6);
+    // A part that many pixels high, if there is still room.
+    let mut part = |height: i32| {
+        let r = RECT { left, top: y, right, bottom: y + s(height) };
+        y = r.bottom;
+        (r.bottom <= panel.bottom).then_some(r)
+    };
+    let (id, name) = d.all[d.shown].clone();
+    let own = d.own.get(&name);
+    let species = d.species(d.shown);
+    let chip = |r: &RECT, i: usize, top: i32, kind: &str| unsafe {
+        let left = r.left + s(61) * i as i32;
+        let r = RECT { left, top, right: left + s(57), bottom: top + s(18) };
+        let (back, front) = type_colors(kind);
+        fill(dc, r, back);
+        write(dc, kind, r, s(11), FW_SEMIBOLD, front, DT_CENTER);
+    };
+    unsafe {
+        if let Some(r) = part(28) {
+            write(dc, &name, RECT { right: r.right - s(48), ..r }, s(20), FW_SEMIBOLD, TEXT, DT_LEFT);
+            if id > 0 {
+                write(dc, &format!("#{id:04}"), r, s(12), FW_NORMAL, DIM, DT_RIGHT);
             }
         }
-        write(dc, &d.note, foot(s(14), if d.note == HINT { split } else { w - s(14) }, 28, 4), s(12), FW_NORMAL, TEXT, DT_LEFT);
-        if d.note == HINT {
-            write(dc, CREDIT, foot(split + s(8), w - s(14), 28, 4), s(11), FW_NORMAL, DIM, DT_RIGHT);
+        if let Some(species) = species && let Some(r) = part(24) {
+            species.types.split('/').enumerate().for_each(|(i, t)| chip(&r, i, r.top + s(2), t));
+        }
+        if let Some(r) = part(38) {
+            let (one, two) = (RECT { bottom: r.top + s(20), ..r }, RECT { top: r.top + s(18), ..r });
+            match (own, species) {
+                (Some(o), _) => {
+                    let (have, need) = state::progress(o.xp);
+                    write(dc, &format!("Lv. {}{}", state::level(o.xp), if o.shiny { "   \u{2605} Shiny" } else { "" }), one, s(13), FW_SEMIBOLD, ACCENT, DT_LEFT);
+                    write(dc, &format!("{have} / {need} XP"), one, s(12), FW_NORMAL, DIM, DT_RIGHT);
+                    bar(dc, RECT { top: r.top + s(23), bottom: r.top + s(28), ..r }, have, need);
+                }
+                (None, Some(species)) if d.has_shape[d.shown] => {
+                    write(dc, &format!("Each ball holds {:.0}% of the time", species.catch_chance() * 100.0), one, s(12), FW_NORMAL, TEXT, DT_LEFT);
+                    let when = if species.only_at_night() { "Comes from 8 pm to 6 am" } else { "Comes at any time" };
+                    let level = state::evolves_at(&name);
+                    let from = if level > 0 { format!(", Lv. {level} or higher") } else { String::new() };
+                    write(dc, &format!("{when}{from}"), two, s(12), FW_NORMAL, DIM, DT_LEFT);
+                }
+                _ => {}
+            }
+        }
+        if let Some(species) = species {
+            if let Some(r) = part(66) {
+                write(dc, "Weak to", RECT { bottom: r.top + s(18), ..r }, s(12), FW_NORMAL, DIM, DT_LEFT);
+                for (i, t) in species.weaknesses().into_iter().enumerate() {
+                    chip(&r, i % 4, r.top + s(20 + 21 * (i as i32 / 4)), t);
+                }
+            }
+            if let Some(r) = part(106) {
+                for (i, label) in ["HP", "Attack", "Defense", "Sp. Atk", "Sp. Def", "Speed"].into_iter().enumerate() {
+                    let top = r.top + s(17) * i as i32;
+                    let row = RECT { top, bottom: top + s(17), ..r };
+                    write(dc, label, row, s(12), FW_NORMAL, DIM, DT_LEFT);
+                    write(dc, &species.stats[i].to_string(), RECT { right: r.left + s(84), ..row }, s(12), FW_NORMAL, TEXT, DT_RIGHT);
+                    // Few go above 160.
+                    bar(dc, RECT { left: r.left + s(94), top: top + s(6), bottom: top + s(11), ..r }, species.stats[i].min(160), 160);
+                }
+            }
+        }
+        let line = state::evolution_line(&name);
+        let mega = state::mega(&name);
+        if line.len() > 1 && let Some(r) = part(82) {
+            let cell = (right - left) / 3;
+            for (i, (stage, level)) in line.iter().enumerate() {
+                let Some(at) = d.all.iter().position(|(_, n)| n == stage) else { continue };
+                let r = RECT { left: r.left + cell * i as i32, right: r.left + cell * (i as i32 + 1), ..r };
+                let art = THUMB as i32 * (zoom(dpi) / 2).max(1);
+                pictures.push((at, r.left + (cell - art) / 2, r.bottom - s(32) - art));
+                let here = at == d.shown;
+                write(dc, stage, RECT { top: r.bottom - s(32), bottom: r.bottom - s(17), ..r }, s(11), if here { FW_SEMIBOLD } else { FW_NORMAL }, if here { TEXT } else { DIM }, DT_CENTER);
+                if *level > 0 {
+                    write(dc, &format!("Lv. {level}"), RECT { top: r.bottom - s(18), bottom: r.bottom - s(4), ..r }, s(11), FW_NORMAL, DIM, DT_CENTER);
+                }
+                d.links.push((r, at));
+            }
+        }
+        if let Some(mega) = mega && let Some(r) = part(18) {
+            let done = d.own.get(&name).is_some_and(|o| o.mega);
+            let ready = d.own.get(&name).is_some_and(|o| state::level(o.xp) >= state::MEGA_LEVEL);
+            let text = if ready { format!("{}: right-click it on the taskbar", mega.title) } else { format!("{} from Lv. {}", mega.title, state::MEGA_LEVEL) };
+            write(dc, &text, r, s(12), FW_NORMAL, if done { ACCENT } else { DIM }, DT_LEFT);
         }
     }
 }
 
-/// Two lines about a Pokémon.
-fn about(id: u32, name: &str) -> [String; 2] {
-    let Some(s) = wild::species(name) else { return [name.to_owned(), String::new()] };
-    let [hp, attack, defense, sp_attack, sp_defense, speed] = s.stats;
-    [
-        format!("#{id:04} {name}   {}   Weak to {}", s.types, s.weaknesses().join(", ")),
-        format!("HP {hp}   Attack {attack}   Defense {defense}   Sp. Atk {sp_attack}   Sp. Def {sp_defense}   Speed {speed}"),
-    ]
+unsafe fn bar(dc: HDC, r: RECT, part: u32, all: u32) {
+    unsafe {
+        fill(dc, r, PANEL);
+        fill(dc, RECT { right: r.left + (r.right - r.left) * part as i32 / all.max(1) as i32, ..r }, ACCENT);
+    }
+}
+
+/// The usual colour of a type, and one for text on it, as Windows writes colours.
+fn type_colors(kind: &str) -> (u32, u32) {
+    const COLORS: [u32; 18] = [
+        0x9fa19f, 0xff8000, 0x81b9ef, 0x9141cb, 0x915121, 0xafa981, 0x91a119, 0x704170, 0x60a1b8,
+        0xe62829, 0x2980ef, 0x3fa129, 0xfac000, 0xef4179, 0x3dcef3, 0x5060e1, 0x624d4e, 0xef70ef,
+    ];
+    let rgb = COLORS[wild::types().position(|t| t == kind).unwrap_or(0)];
+    let (r, g, b) = (rgb >> 16, rgb >> 8 & 255, rgb & 255);
+    (b << 16 | g << 8 | r, if r * 3 + g * 6 + b > 1300 { BACK } else { 0xffffff })
 }
 
 /// `px` are the pixels behind `dc`.
-unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, out: &[String], busy: &HashSet<String>, focused: bool, w: i32, h: i32, dpi: i32) {
+unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, focused: bool, w: i32, h: i32, dpi: i32) {
     let s = |n: i32| n * dpi / 96;
     let (tw, th) = tile(dpi);
     let cols = columns(w, dpi);
     let first = d.scroll / th * cols;
-    let seen: Vec<(usize, usize, RECT)> = (first..(first + (h / th + 2) * cols).min(d.list.len() as i32))
+    let seen: Vec<(usize, RECT)> = (first..(first + (h / th + 2) * cols).min(d.list.len() as i32))
         .map(|i| {
             let (left, top) = (i % cols * tw, i / cols * th - d.scroll);
-            (i as usize, d.list[i as usize], RECT { left, top, right: left + tw, bottom: top + th })
+            (d.list[i as usize], RECT { left, top, right: left + tw, bottom: top + th })
         })
         .collect();
     unsafe {
         fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, BACK);
-        for (i, at, r) in &seen {
-            if *i == d.selected {
+        if d.list.is_empty() {
+            write(dc, "Nothing matches. Change the search or the filters.", RECT { left: 0, top: 0, right: w, bottom: h }, s(14), FW_NORMAL, DIM, DT_CENTER);
+        }
+        for (at, r) in &seen {
+            if *at == d.shown {
                 if focused {
                     fill(dc, *r, TEXT);
                 }
                 fill(dc, RECT { left: r.left + 2, top: r.top + 2, right: r.right - 2, bottom: r.bottom - 2 }, PANEL);
             }
-            if out.contains(&d.all[*at].1) {
+            if d.out.contains(&d.all[*at].1) {
                 fill(dc, RECT { left: r.left + s(10), top: r.bottom - s(6), right: r.right - s(10), bottom: r.bottom - s(3) }, ACCENT);
             }
         }
         GdiFlush();
     }
-    for (_, at, r) in &seen {
-        let (id, name) = &d.all[*at];
-        let corner = (r.left + s(10), r.top + s(14));
-        if d.own.contains_key(name) {
-            let picture = d.pictures.entry(name.clone())
-                .or_insert_with(|| sprite::thumb(&sprite::packs_dir().join(name)).ok());
-            if let Some(f) = picture {
-                stamp(px, w, h, corner, zoom(dpi), f.px.iter().copied());
-            }
-        } else if d.has_shape[*at] {
-            stamp(px, w, h, corner, zoom(dpi), shape(&d.shapes, *id).map(|solid| if solid { 0xff5c_646e } else { 0 }));
-        }
+    for (at, r) in &seen {
+        d.picture(*at, px, (w, h), (r.left + s(10), r.top + s(14)), zoom(dpi));
     }
-    for (_, at, r) in &seen {
+    for (at, r) in &seen {
         let (id, name) = &d.all[*at];
         let own = d.own.get(name);
         let line = |top, bottom| RECT { left: r.left + s(4), top: r.bottom - s(top), right: r.right - s(4), bottom: r.bottom - s(bottom) };
         let below = match own {
             Some(o) => format!("{}Lv. {}", if o.shiny { "\u{2605} " } else { "" }, state::level(o.xp)),
-            None if busy.contains(name) => "Fetching\u{2026}".to_owned(),
             None if d.tracked.as_ref() == Some(name) => "Tracking".to_owned(),
             None if d.has_shape[*at] => format!("#{id:04}"),
             None => "No sprite yet".to_owned(),
@@ -531,10 +947,15 @@ fn shape(shapes: &Frame, id: u32) -> impl Iterator<Item = bool> + '_ {
     (0..THUMB * THUMB).map(move |i| shapes.px[(top + i / THUMB) * shapes.w + left + i % THUMB] & 1 != 0)
 }
 
-/// Draw a tile picture enlarged, over what is already there. Parts outside are skipped.
-fn stamp(px: &mut [u32], w: i32, h: i32, (left, top): (i32, i32), zoom: i32, art: impl Iterator<Item = u32>) {
+/// How one that is not collected looks.
+fn shadow(shapes: &Frame, id: u32) -> impl Iterator<Item = u32> + '_ {
+    shape(shapes, id).map(|solid| if solid { 0xff5c_646e } else { 0 })
+}
+
+/// Draw a picture `across` pixels wide enlarged, over what is already there. Parts outside are skipped.
+fn stamp(px: &mut [u32], (w, h): (i32, i32), (left, top): (i32, i32), zoom: i32, across: usize, art: impl Iterator<Item = u32>) {
     for (i, p) in art.enumerate().filter(|(_, p)| *p != 0) {
-        let (ax, ay) = ((i % THUMB) as i32, (i / THUMB) as i32);
+        let (ax, ay) = ((i % across) as i32, (i / across) as i32);
         for y in (top + ay * zoom).max(0)..(top + (ay + 1) * zoom).min(h) {
             for x in (left + ax * zoom).max(0)..(left + (ax + 1) * zoom).min(w) {
                 let under = &mut px[(y * w + x) as usize];
@@ -556,10 +977,25 @@ mod tests {
         let mut art = vec![0u32; THUMB * THUMB];
         (art[0], art[1]) = (0xffff_0000, 0x8000_0080);
         // Half of the first pixel is off the left edge.
-        stamp(&mut px, 4, 3, (-1, 0), 2, art.into_iter());
+        stamp(&mut px, (4, 3), (-1, 0), 2, THUMB, art.into_iter());
         assert_eq!(px[..4], [0xff_0000, 0x07_0787, 0x07_0787, 0x10_1010]);
         assert_eq!(px[4..8], px[..4].to_vec()[..]);
         assert_eq!(px[8..], [0x10_1010; 4]);
+    }
+
+    #[test]
+    fn filters_leave_out_the_rest() {
+        let species = wild::all_species();
+        let own = |shiny| Own { xp: 0, shiny, mega: false, since: SystemTime::UNIX_EPOCH };
+        let fire = choices(TYPE).iter().position(|t| *t == "Fire").unwrap();
+        let charizard = |filter, own: Option<&Own>| passes(&filter, 6, "Charizard", species.get(5), own);
+        assert!(charizard([0; 4], None) && charizard([4, fire, 1, 0], None));
+        assert!(charizard([1, 0, 0, 0], Some(&own(false))) && !charizard([1, 0, 0, 0], None));
+        assert!(charizard([3, 0, 0, 0], Some(&own(true))) && !charizard([3, 0, 0, 0], Some(&own(false))));
+        assert!(!charizard([2, 0, 0, 0], Some(&own(false))) && !charizard([0, 0, 2, 0], None) && !charizard([0, 1, 0, 0], None));
+        // The user's own pets have no region or type.
+        assert!(passes(&[0; 4], 0, "Blob", None, None) && !passes(&[0, 0, 1, 0], 0, "Blob", None, None));
+        assert!(in_region(1, 151) && in_region(2, 152) && in_region(9, 1025));
     }
 
     #[test]
