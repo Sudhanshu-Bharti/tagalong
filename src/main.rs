@@ -4,6 +4,7 @@ mod brain;
 mod fetch;
 mod pokedex;
 mod sprite;
+mod state;
 
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(not(windows), path = "other.rs")]

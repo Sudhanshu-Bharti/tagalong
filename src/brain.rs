@@ -1,6 +1,6 @@
 //! What the pet is doing and where. No OS calls, so every platform behaves the same.
 
-use crate::sprite::Pet;
+use crate::{sprite::Pet, state};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pose {
@@ -9,6 +9,13 @@ pub enum Pose {
     Idle,
     Sleep,
     Emote,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    None,
+    LevelUp(u16),
+    Evolve { level: u16, into: &'static str },
 }
 
 /// Longest nap between ticks; the platform uses each tick to notice full-screen apps.
@@ -27,25 +34,66 @@ pub struct Brain {
     seed: u32,
     emote_idx: usize,
     n_emotes: usize,
+    pub xp: u32,
+    xp_timer: u32,
+    name: String,
 }
 
 impl Brain {
-    pub fn new(seed: u32, scale: f32, width: f32, floor: f32, n_emotes: usize) -> Self {
+    pub fn new(name: &str, seed: u32, scale: f32, width: f32, floor: f32, n_emotes: usize) -> Self {
+        let xp = state::load_xp(name);
         let mut b = Brain {
             x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0,
-            scale, seed: seed | 1, emote_idx: 0, n_emotes,
+            scale, seed: seed | 1, emote_idx: 0, n_emotes, xp, xp_timer: 0,
+            name: name.to_owned(),
         };
         b.x = b.rand(0, width.max(1.0) as u32) as f32;
         b
     }
 
+    #[allow(dead_code)]
+    pub fn level(&self) -> u16 { state::level(self.xp) }
+
+    pub fn set_name(&mut self, name: &str) {
+        state::save_xp(&self.name, self.xp);
+        self.name = name.to_owned();
+        self.xp = state::load_xp(name);
+        self.xp_timer = 0;
+    }
+
+    /// Award XP and check for level-up / evolution. Called from step() and poke().
+    fn gain_xp(&mut self, amount: u32) -> Event {
+        let old_level = state::level(self.xp);
+        self.xp += amount;
+        let new_level = state::level(self.xp);
+        if new_level > old_level {
+            if let Some(into) = state::evolution(&self.name, new_level) {
+                return Event::Evolve { level: new_level, into };
+            }
+            return Event::LevelUp(new_level);
+        }
+        Event::None
+    }
+
+    pub fn save(&self) {
+        state::save_xp(&self.name, self.xp);
+    }
+
     /// Advance by `dt` ms. `width` is how far right `x` may go.
-    pub fn step(&mut self, dt: u32, width: f32, floor: f32) {
+    pub fn step(&mut self, dt: u32, width: f32, floor: f32) -> Event {
         self.anim_ms = self.anim_ms.wrapping_add(dt);
         self.pose_left = self.pose_left.saturating_sub(dt);
         if self.pose_left == 0 {
             self.next_pose();
         }
+        // +1 XP every 10 seconds.
+        self.xp_timer += dt;
+        let event = if self.xp_timer >= 10_000 {
+            self.xp_timer -= 10_000;
+            self.gain_xp(1)
+        } else {
+            Event::None
+        };
 
         // After a long wait, move as if one normal tick passed instead of teleporting.
         let s = dt.min(50) as f32 / 1000.0;
@@ -73,10 +121,11 @@ impl Brain {
                 (self.y, self.vy) = (floor, 0.0);
             }
         }
+        event
     }
 
-    /// Clicked: wake up and hop, playing a random emote if available.
-    pub fn poke(&mut self) {
+    /// Clicked: wake up, hop, play a random emote, and earn XP.
+    pub fn poke(&mut self) -> Event {
         if self.n_emotes > 0 {
             self.emote_idx = (self.emote_idx + 1) % self.n_emotes;
             self.set(Pose::Emote, 1500);
@@ -86,6 +135,7 @@ impl Brain {
         if self.vy == 0.0 {
             self.vy = -90.0 * self.scale;
         }
+        self.gain_xp(10)
     }
 
     fn anim<'a>(&self, pet: &'a Pet) -> &'a crate::sprite::Anim {
@@ -163,13 +213,13 @@ mod tests {
     #[test]
     fn an_hour_of_roaming_stays_on_screen_and_uses_every_pose() {
         let pet = crate::sprite::test_pet();
-        let mut b = Brain::new(42, 2.0, 800.0, 1000.0, pet.emotes.len());
+        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, pet.emotes.len());
         let (mut ms, mut ticks) = (0, 0);
         let (mut seen_core, mut seen_emote) = ([false; 4], false);
         while ms < 3_600_000 {
             let wait = b.wait(&pet, 1000.0);
             assert!((16..=MAX_WAIT).contains(&wait));
-            b.step(wait, 800.0, 1000.0);
+            let _ = b.step(wait, 800.0, 1000.0);
             assert!((0.0..=800.0).contains(&b.x) && b.y == 1000.0);
             if b.pose == Pose::Emote { seen_emote = true; } else { seen_core[b.pose as usize] = true; }
             ms += wait;
@@ -182,14 +232,14 @@ mod tests {
 
     #[test]
     fn follows_the_taskbar_and_lands_after_a_hop() {
-        let mut b = Brain::new(1, 2.0, 800.0, 1078.0, 0);
-        let settle = |b: &mut Brain, floor: f32| (0..200).for_each(|_| b.step(16, 800.0, floor));
+        let mut b = Brain::new("test", 1, 2.0, 800.0, 1078.0, 0);
+        let settle = |b: &mut Brain, floor: f32| (0..200).for_each(|_| { let _ = b.step(16, 800.0, floor); });
         settle(&mut b, 1020.0);
         assert_eq!(b.y, 1020.0);
         settle(&mut b, 1078.0);
         assert_eq!(b.y, 1078.0);
         b.poke();
-        b.step(16, 800.0, 1078.0);
+        let _ = b.step(16, 800.0, 1078.0);
         assert!(b.y < 1078.0);
         settle(&mut b, 1078.0);
         assert_eq!((b.y, b.vy), (1078.0, 0.0));

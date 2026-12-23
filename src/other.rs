@@ -3,7 +3,7 @@
 //! shortcut: the pet walks along the screen edge and does not hide for full-screen apps, because
 //! winit exposes neither the Dock/panel nor that state; add native calls per OS if it gets in the way.
 
-use crate::{brain::Brain, sprite::{self, Pet}};
+use crate::{brain::{Brain, Event}, sprite::{self, Pet}};
 use softbuffer::{AlphaMode, Context, Pixel, Surface};
 use std::{num::NonZeroU32, rc::Rc, time::{Duration, Instant}};
 use winit::{
@@ -82,7 +82,7 @@ impl ApplicationHandler for App {
         let context = Context::new(window.clone()).expect("no drawing context");
         let surface = Surface::new(&context, window.clone()).expect("no drawing surface");
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
-        let brain = Brain::new(seed, scale as f32, screen.1 - pet.w as f32, screen.2, pet.emotes.len());
+        let brain = Brain::new(&self.name, seed, scale as f32, screen.1 - pet.w as f32, screen.2, pet.emotes.len());
         let mut live = Live { window, surface, pet, brain, screen, last_tick: Instant::now(), shown: None };
         live.fit();
         self.live = Some(live);
@@ -103,7 +103,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => match button {
                 MouseButton::Left => {
-                    live.brain.poke();
+                    let _ = live.brain.poke();
                     live.tick(el);
                 }
                 MouseButton::Right => {
@@ -125,7 +125,12 @@ impl Live {
         let (left, width, floor) = self.screen;
         let dt = self.last_tick.elapsed().as_millis() as u32;
         self.last_tick = Instant::now();
-        self.brain.step(dt, width - self.pet.w as f32, floor);
+        let event = self.brain.step(dt, width - self.pet.w as f32, floor);
+        match &event {
+            Event::LevelUp(lvl) => { self.brain.save(); eprintln!("{} grew to Lv.{lvl}!", "pet"); }
+            Event::Evolve { level, into } => { self.brain.save(); eprintln!("Evolving into {into} at Lv.{level}!"); }
+            Event::None => {}
+        }
 
         let (x, y) = (left + self.brain.x, self.brain.y - self.pet.h as f32);
         self.window.set_outer_position(PhysicalPosition::new(x as i32, y as i32));

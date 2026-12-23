@@ -2,7 +2,7 @@
 //! The compositor blends the pet, clicks on its transparent pixels fall through,
 //! and it never takes focus. Between ticks the thread is asleep.
 
-use crate::{brain::Brain, sprite::{self, Pet}};
+use crate::{brain::{Brain, Event}, sprite::{self, Pet}, state};
 use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, time::Instant};
 use windows_sys::{
     Win32::{
@@ -112,10 +112,11 @@ pub fn run(name: &str) {
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
         let (screen, floor) = ground();
         let icon = pokeball_icon();
+        let brain = Brain::new(&name, seed, scale as f32, screen - pet.w as f32, floor, pet.emotes.len());
         let mut app = App {
             hwnd,
             name,
-            brain: Brain::new(seed, scale as f32, screen - pet.w as f32, floor, pet.emotes.len()),
+            brain,
             pet,
             dc: CreateCompatibleDC(null_mut()),
             bitmap: null_mut(),
@@ -176,7 +177,8 @@ impl App {
                 return;
             }
             let (screen, floor) = self.ground;
-            self.brain.step(dt, screen - self.pet.w as f32, floor);
+            let event = self.brain.step(dt, screen - self.pet.w as f32, floor);
+            self.handle_event(event);
             self.paint();
             SetTimer(self.hwnd, 1, self.brain.wait(&self.pet, floor), None);
         }
@@ -232,11 +234,35 @@ impl App {
     fn change_pet(&mut self, name: &str) -> Result<(), String> {
         let scale = unsafe { scale(self.hwnd) };
         self.pet = sprite::load(name, scale)?;
+        self.brain.set_name(name);
         self.name = name.to_owned();
         self.brain.scale = scale as f32;
         self.brain.set_emotes(self.pet.emotes.len());
         unsafe { self.make_canvas() };
         Ok(())
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::None => {}
+            Event::LevelUp(lvl) => {
+                self.brain.save();
+                balloon(self.hwnd, &format!("{} grew to Lv.{}!", self.name, lvl));
+            }
+            Event::Evolve { level, into } => {
+                self.brain.save();
+                // Fetch the evolved form if not installed yet.
+                let _ = crate::fetch::fetch(into);
+                if sprite::names().iter().any(|n| n == into) {
+                    let old = self.name.clone();
+                    let _ = self.change_pet(into);
+                    sprite::save(into);
+                    balloon(self.hwnd, &format!("{old} evolved into {into}! (Lv.{level})"));
+                } else {
+                    balloon(self.hwnd, &format!("{} grew to Lv.{level}!", self.name));
+                }
+            }
+        }
     }
 }
 
@@ -246,7 +272,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe {
         match msg {
             WM_TIMER if wp == 1 => tick(),
-            WM_LBUTTONDOWN => { with_app(|a| a.brain.poke()); tick(); }
+            WM_LBUTTONDOWN => { with_app(|a| { let e = a.brain.poke(); a.handle_event(e); }); tick(); }
             WM_RBUTTONUP => tray_menu(hwnd),
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
                 with_app(|a| { a.ground = ground(); a.change_pet(&a.name.clone()) });
@@ -256,11 +282,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let event = (lp & 0xFFFF) as u32;
                 match event {
                     WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
-                    WM_LBUTTONDBLCLK => { with_app(|a| a.brain.poke()); tick(); }
+                    WM_LBUTTONDBLCLK => { with_app(|a| { let e = a.brain.poke(); a.handle_event(e); }); tick(); }
                     _ => {}
                 }
             }
             WM_DESTROY => {
+                with_app(|a| a.brain.save());
                 remove_tray(hwnd);
                 PostQuitMessage(0);
             }
@@ -337,7 +364,8 @@ unsafe fn tray_menu(hwnd: HWND) {
                 AppendMenuW(root, MF_POPUP, group.1 as usize, wide(&group.0).as_ptr());
             }
             let check = if *name == current { MF_CHECKED } else { 0 };
-            let label = wide(&name.replace('&', "&&"));
+            let lvl = state::level(state::load_xp(name));
+            let label = wide(&format!("{} Lv.{lvl}", name.replace('&', "&&")));
             AppendMenuW(if split { group.1 } else { root }, MF_STRING | check, MENU_PETS + i, label.as_ptr());
         }
         AppendMenuW(root, MF_SEPARATOR, 0, null());
@@ -582,6 +610,24 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 fn alert(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("tagalong"), MB_OK | MB_ICONWARNING) };
+}
+
+fn balloon(hwnd: HWND, text: &str) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = 0x00000001; // NIIF_INFO
+        for (i, c) in text.encode_utf16().take(255).enumerate() {
+            nid.szInfo[i] = c;
+        }
+        for (i, c) in "tagalong".encode_utf16().enumerate() {
+            nid.szInfoTitle[i] = c;
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 }
 
 fn loword(v: usize) -> u16 { v as u16 }
