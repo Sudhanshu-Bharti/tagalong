@@ -53,6 +53,7 @@ const TRAY_UID: u32 = 1;
 const IDC_EDIT: u16 = 200;
 const IDC_FETCH: u16 = 201;
 const IDC_STATUS: u16 = 202;
+const IDC_LIST: u16 = 203;
 const TIMER_CLOSE_DLG: usize = 99;
 
 pub fn run(name: &str) {
@@ -372,8 +373,16 @@ unsafe fn tray_menu(hwnd: HWND) {
 
 // ── Fetch dialog ────────────────────────────────────────────────────
 
+const LBS_NOTIFY: u32 = 0x0001;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETTEXT: u32 = 0x0189;
+const LB_SETCURSEL: u32 = 0x0186;
+const LBN_DBLCLK: u16 = 2;
+const EN_CHANGE: u16 = 0x0300;
+
 unsafe fn show_fetch_dialog(owner: HWND) {
-    // If already open, bring to front.
     let already = with_app(|a| a.fetch_dlg).unwrap_or(null_mut());
     if !already.is_null() {
         unsafe { SetForegroundWindow(already); }
@@ -382,7 +391,7 @@ unsafe fn show_fetch_dialog(owner: HWND) {
 
     unsafe {
         let inst = GetModuleHandleW(null());
-        let (dw, dh) = (360, 120);
+        let (dw, dh) = (380, 420);
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let dlg = CreateWindowExW(
@@ -393,7 +402,7 @@ unsafe fn show_fetch_dialog(owner: HWND) {
             owner, null_mut(), inst, null(),
         );
         let font = GetStockObject(DEFAULT_GUI_FONT);
-        let child = |cls, text, style, x, y, w, h, id| {
+        let child = |cls, text, style: u32, x, y, w, h, id| {
             let c = CreateWindowExW(
                 0, cls, text, WS_CHILD | WS_VISIBLE | style,
                 x, y, w, h, dlg, id as _, inst, null(),
@@ -401,13 +410,35 @@ unsafe fn show_fetch_dialog(owner: HWND) {
             SendMessageW(c, WM_SETFONT, font as _, 1);
             c
         };
-        child(w!("STATIC"), w!("Name or #:"), 0, 12, 17, 70, 20, 0);
-        child(w!("EDIT"), w!(""), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32, 86, 14, 180, 24, IDC_EDIT as _);
-        child(w!("BUTTON"), w!("Fetch"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 274, 13, 65, 26, IDC_FETCH as _);
-        child(w!("STATIC"), w!("Enter a Pok\u{00E9}mon name or Pok\u{00E9}dex number."), 0, 12, 50, 320, 40, IDC_STATUS as _);
+        child(w!("STATIC"), w!("Search:"), 0, 12, 14, 50, 20, 0);
+        child(w!("EDIT"), w!(""), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+              65, 11, 220, 24, IDC_EDIT as _);
+        child(w!("BUTTON"), w!("Fetch"), WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+              293, 10, 60, 26, IDC_FETCH as _);
+        child(w!("LISTBOX"), w!(""),
+              WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY,
+              12, 44, 341, 310, IDC_LIST as _);
+        child(w!("STATIC"), w!("Type to search all 1025 Pok\u{00E9}mon."), 0,
+              12, 360, 341, 20, IDC_STATUS as _);
 
+        populate_list(dlg, "");
         SetFocus(GetDlgItem(dlg, IDC_EDIT as i32));
         with_app(|a| a.fetch_dlg = dlg);
+    }
+}
+
+unsafe fn populate_list(dlg: HWND, query: &str) {
+    unsafe {
+        let list = GetDlgItem(dlg, IDC_LIST as i32);
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        let results = crate::pokedex::search(query);
+        for (id, name) in &results {
+            let label = wide(&format!("#{id:04}  {name}"));
+            SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as _);
+        }
+        if !results.is_empty() {
+            SendMessageW(list, LB_SETCURSEL, 0, 0);
+        }
     }
 }
 
@@ -415,6 +446,16 @@ unsafe extern "system" fn fetch_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     unsafe {
         match msg {
             WM_COMMAND if loword(wp) == IDC_FETCH && hiword(wp) == BN_CLICKED as u16 => {
+                do_fetch(hwnd);
+            }
+            WM_COMMAND if loword(wp) == IDC_EDIT && hiword(wp) == EN_CHANGE => {
+                let edit = GetDlgItem(hwnd, IDC_EDIT as i32);
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(edit, buf.as_mut_ptr(), 128);
+                let q = String::from_utf16_lossy(&buf[..len as usize]);
+                populate_list(hwnd, q.trim());
+            }
+            WM_COMMAND if loword(wp) == IDC_LIST && hiword(wp) == LBN_DBLCLK => {
                 do_fetch(hwnd);
             }
             WM_TIMER if wp == TIMER_CLOSE_DLG => {
@@ -434,16 +475,30 @@ unsafe extern "system" fn fetch_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 unsafe fn do_fetch(hwnd: HWND) {
     unsafe {
         let edit = GetDlgItem(hwnd, IDC_EDIT as i32);
+        let list = GetDlgItem(hwnd, IDC_LIST as i32);
         let status = GetDlgItem(hwnd, IDC_STATUS as i32);
         let btn = GetDlgItem(hwnd, IDC_FETCH as i32);
-        let mut buf = [0u16; 128];
-        let len = GetWindowTextW(edit, buf.as_mut_ptr(), 128);
-        let query: String = String::from_utf16_lossy(&buf[..len as usize]).trim().to_owned();
+
+        // Prefer the selected list item; fall back to the edit text.
+        let query = {
+            let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+            if sel >= 0 {
+                let mut buf = [0u16; 256];
+                SendMessageW(list, LB_GETTEXT, sel as _, buf.as_mut_ptr() as _);
+                let s = String::from_utf16_lossy(&buf);
+                // Strip the "#0025  " prefix → just the name.
+                s.trim_matches('\0').split("  ").last().unwrap_or("").trim().to_owned()
+            } else {
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(edit, buf.as_mut_ptr(), 128);
+                String::from_utf16_lossy(&buf[..len as usize]).trim().to_owned()
+            }
+        };
         if query.is_empty() { return; }
 
-        SetWindowTextW(status, wide("Downloading\u{2026}").as_ptr());
+        SetWindowTextW(status, wide(&format!("Downloading {query}\u{2026}")).as_ptr());
         EnableWindow(btn, FALSE);
-        // Process pending paints so the user sees "Downloading…" before the blocking fetch.
+        EnableWindow(edit, FALSE);
         let mut m: MSG = zeroed();
         while PeekMessageW(&mut m, hwnd, WM_PAINT, WM_PAINT, PM_REMOVE) != 0 {
             DispatchMessageW(&m);
@@ -460,6 +515,7 @@ unsafe fn do_fetch(hwnd: HWND) {
             Err(e) => {
                 SetWindowTextW(status, wide(&e).as_ptr());
                 EnableWindow(btn, TRUE);
+                EnableWindow(edit, TRUE);
             }
         }
     }
