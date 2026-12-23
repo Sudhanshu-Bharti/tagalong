@@ -19,6 +19,7 @@ On first launch it fetches Pikachu automatically.
 | Evolve at the right level | yes | no |
 | Choose pets | Pokédex or tray icon menu, up to 6 at once | right-click for the next one |
 | Send a pet home | right-click it | no |
+| Mega Evolve | right-click a pet at Lv. 50 | no |
 | Fetch new | tray icon → Pokédex…, then click one | `tagalong fetch <name>` |
 | Start with the computer | tray icon menu | no |
 | Quit | tray icon menu | middle-click |
@@ -35,6 +36,12 @@ Click one to fetch it, bring it out or send it home. Type to search.
 
 A pet earns 1 XP every 10 seconds and 10 XP per click. Evolving keeps its XP. One fetch in 20 is
 shiny, and a shiny stays shiny when it evolves.
+
+## Mega Evolution (Windows)
+
+40 Pokémon can Mega Evolve, and Groudon, Kyogre and Dialga have a Primal form. From level 50,
+right-click one to change it for 5 minutes. Level and XP stay the same. The Pokédex marks them
+"Mega" or "Primal", in yellow once you have done it.
 
 ## Pokémon (Gen 1–9)
 

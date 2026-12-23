@@ -44,6 +44,8 @@ struct Dex {
 struct Own {
     xp: u32,
     shiny: bool,
+    /// Has been in its Mega form.
+    mega: bool,
 }
 
 thread_local!(static DEX: RefCell<Option<Dex>> = const { RefCell::new(None) });
@@ -152,7 +154,7 @@ pub fn tell(text: &str) -> bool {
 pub fn refresh() {
     with_dex(|d| {
         d.own = sprite::names().into_iter()
-            .map(|n| (n.clone(), Own { xp: state::load_xp(&n), shiny: state::is_shiny(&n) }))
+            .map(|n| (n.clone(), Own { xp: state::load_xp(&n), shiny: state::is_shiny(&n), mega: sprite::mega_dir(&n).join("AnimData.xml").is_file() }))
             .collect();
         d.pictures.clear();
     });
@@ -180,7 +182,7 @@ fn search() {
 
 fn tile(dpi: i32) -> (i32, i32) {
     let art = THUMB as i32 * zoom(dpi);
-    (art + 20 * dpi / 96, art + 46 * dpi / 96)
+    (art + 20 * dpi / 96, art + 54 * dpi / 96)
 }
 
 /// Screen pixels per art pixel, the same as for the pets.
@@ -457,7 +459,7 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, out: &[String], busy: 
     }
     for (_, at, r) in &seen {
         let (id, name) = &d.all[*at];
-        let corner = (r.left + s(10), r.top + s(6));
+        let corner = (r.left + s(10), r.top + s(14));
         if d.own.contains_key(name) {
             let picture = d.pictures.entry(name.clone())
                 .or_insert_with(|| sprite::thumb(&sprite::packs_dir().join(name)).ok());
@@ -479,6 +481,11 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, out: &[String], busy: 
             None => "No sprite yet".to_owned(),
         };
         unsafe {
+            if let Some(mega) = state::mega(name) {
+                let corner = RECT { left: r.left, top: r.top + s(1), right: r.right - s(6), bottom: r.top + s(14) };
+                let color = if own.is_some_and(|o| o.mega) { ACCENT } else { DIM };
+                write(dc, if mega.is_primal() { "Primal" } else { "Mega" }, corner, s(10), FW_SEMIBOLD, color, DT_RIGHT);
+            }
             write(dc, name, line(39, 23), s(12), if own.is_some() { FW_SEMIBOLD } else { FW_NORMAL }, if own.is_some() { TEXT } else { DIM }, DT_CENTER);
             write(dc, &below, line(23, 8), s(11), FW_NORMAL, if own.is_some_and(|o| o.shiny) { ACCENT } else { DIM }, DT_CENTER);
         }

@@ -3,7 +3,7 @@
 //! and they never take focus. Between ticks the thread is asleep.
 
 use crate::{brain::{Brain, Event, Pose}, sprite::{self, Frame, Pet}, dex, state};
-use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::Mutex, time::Instant};
+use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::Mutex, time::{Duration, Instant}};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -50,6 +50,8 @@ struct Walker {
     shown: Option<((usize, usize), i32, i32)>,
     grab: Option<Grab>,
     evolving: Option<Evolving>,
+    /// It is in its Mega form until then.
+    mega_until: Option<Instant>,
 }
 
 /// The left button is down on the pet. It is a click until the mouse has moved.
@@ -62,8 +64,15 @@ struct Grab {
 
 struct Evolving {
     since: Instant,
-    into: String,
+    into: Form,
     pet: Pet,
+}
+
+enum Form {
+    Evolved(String),
+    Mega,
+    /// Back from Mega.
+    Normal,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -77,12 +86,15 @@ const MENU_QUIT: usize = 2;
 const MENU_DEX: usize = 3;
 const MENU_HOME: usize = 4;
 const MENU_STARTUP: usize = 5;
+const MENU_MEGA: usize = 6;
 const MENU_PETS: usize = 100;
 
 /// Pet windows have this much spare width in pixels. Sliding the picture inside the window costs
 /// half as much as moving the window. It must stay narrower than any pet, so that most of the
 /// window is always on the pet's own screen.
 const SLACK: i32 = 32;
+
+const MEGA_TIME: Duration = Duration::from_secs(5 * 60);
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_FETCHED: u32 = WM_USER + 2;
@@ -212,9 +224,16 @@ impl App {
             let event = self.party[i].step(self.ground);
             self.handle_event(i, event);
             if self.party[i].evolving.as_ref().is_some_and(|e| e.since.elapsed().as_millis() as u32 >= EVOLVE_MS) {
-                let old = self.party[i].finish_evolving();
+                let news = self.party[i].finish_evolving();
                 self.save_party();
-                balloon(self.host, &format!("{old} evolved into {}!", self.party[i].name));
+                if let Some(news) = news {
+                    balloon(self.host, &news);
+                }
+            }
+            let w = &mut self.party[i];
+            if w.evolving.is_none() && w.grab.is_none() && w.mega_until.is_some_and(|t| t <= Instant::now()) && !w.transform(Form::Normal) {
+                // Its normal art is gone. Try again later, not on every tick.
+                w.mega_until = Some(Instant::now() + MEGA_TIME);
             }
             self.greet(i);
             self.party[i].paint();
@@ -263,7 +282,7 @@ impl App {
             let cx = (x + w / 2 - cw / 2).clamp(0, (self.ground.0 as i32 - cw).max(0));
             let cy = (top + head as i32 - ch - 8 * dpi / 96).max(0);
             SetWindowPos(self.card, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
-            let now = Some((p.name.clone(), p.brain.xp));
+            let now = Some((p.title().to_owned(), p.brain.xp));
             if self.carded != now {
                 self.carded = now;
                 InvalidateRect(self.card, null(), FALSE);
@@ -279,7 +298,7 @@ impl App {
     }
 
     fn is_out(&self, name: &str) -> bool {
-        self.party.iter().any(|w| w.name == name || w.evolving.as_ref().is_some_and(|e| e.into == name))
+        self.party.iter().any(|w| w.name == name || matches!(&w.evolving, Some(Evolving { into: Form::Evolved(into), .. }) if into == name))
     }
 
     pub fn names_out(&self) -> Vec<String> {
@@ -341,7 +360,8 @@ impl App {
             if w.evolving.is_some() {
                 w.finish_evolving();
             }
-            if let Ok(pet) = sprite::load(&w.name, scale) {
+            let art = if w.mega_until.is_some() { sprite::load_mega } else { sprite::load };
+            if let Ok(pet) = art(&w.name, scale) {
                 w.wear(pet, scale);
             }
         }
@@ -359,7 +379,7 @@ impl App {
         // With its evolved form already walking around, it waits.
         if let Some(into) = into.filter(|into| w.evolving.is_none() && !self.is_out(into))
             && self.has_form(into, w.shiny)
-            && self.start_evolving(i, into)
+            && self.party[i].transform(Form::Evolved(into.to_owned()))
         {
             return;
         }
@@ -378,15 +398,24 @@ impl App {
         sprite::names().iter().any(|n| n == name) && (!shiny || state::is_shiny(name))
     }
 
-    fn start_evolving(&mut self, i: usize, into: &str) -> bool {
-        let Ok(pet) = sprite::load(into, self.party[i].brain.scale as usize) else { return false };
-        let w = &mut self.party[i];
-        unsafe { w.make_canvas(w.pet.w.max(pet.w), w.pet.h.max(pet.h)) };
-        w.evolving = Some(Evolving { since: Instant::now(), into: into.to_owned(), pet });
-        true
+    /// Mega Evolve a pet that is out, or change it back.
+    fn mega_evolve(&mut self, name: &str) {
+        let Some(mega) = state::mega(name) else { return };
+        let Some(w) = self.party.iter_mut().find(|w| w.name == name && w.evolving.is_none()) else { return };
+        if w.mega_until.is_some() {
+            w.transform(Form::Normal);
+        } else if !(state::has_mega_art(name) && w.transform(Form::Mega)) {
+            let name = name.to_owned();
+            self.start_download(mega.title, false, move || crate::fetch::fetch_mega(&name));
+        }
     }
 
     pub fn download(&mut self, name: &str, shiny: Option<bool>, asked: bool) {
+        let query = name.to_owned();
+        self.start_download(name, asked, move || crate::fetch::fetch(&query, shiny));
+    }
+
+    fn start_download(&mut self, name: &str, asked: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         if let Some(d) = self.downloads.iter_mut().find(|d| d.0 == name) {
             d.1 |= asked;
             return;
@@ -394,16 +423,23 @@ impl App {
         self.downloads.push((name.to_owned(), asked));
         let (name, host) = (name.to_owned(), self.host as usize);
         std::thread::spawn(move || {
-            let result = crate::fetch::fetch(&name, shiny);
+            let result = job();
             DONE.lock().unwrap().push((name, result));
             unsafe { PostMessageW(host as HWND, WM_FETCHED, 0, 0) };
         });
     }
 
-    /// Returns what to tell the Pokédex, if it asked for this one.
+    /// Returns what to tell the user, if anything.
     fn fetched(&mut self, name: &str, result: Result<String, String>) -> Option<Result<String, String>> {
         let at = self.downloads.iter().position(|d| d.0 == name)?;
         let (_, asked) = self.downloads.remove(at);
+        if let Some(w) = self.party.iter_mut().find(|w| state::mega(&w.name).is_some_and(|m| m.title == name)) {
+            return match result {
+                Err(e) => Some(Err(e)),
+                Ok(_) if w.evolving.is_some() || w.transform(Form::Mega) => None,
+                Ok(_) => Some(Err(format!("The art for {name} could not be read."))),
+            };
+        }
         // No shiny art for the next form: it evolves into the normal colours.
         let usable = sprite::names().iter().any(|n| n == name);
         let ready = self.party.iter().position(|w| {
@@ -415,7 +451,7 @@ impl App {
             && !asked
             && !self.is_out(name)
         {
-            self.start_evolving(i, name);
+            self.party[i].transform(Form::Evolved(name.to_owned()));
         }
         asked.then(|| result.and_then(|name| self.join(&name)))
     }
@@ -468,6 +504,7 @@ impl Walker {
                 shown: None,
                 grab: None,
                 evolving: None,
+                mega_until: None,
             };
             w.make_canvas(w.pet.w, w.pet.h);
             Ok(w)
@@ -482,6 +519,11 @@ impl Walker {
 
     fn centre(&self) -> f32 {
         self.brain.x + self.pet.w as f32 / 2.0
+    }
+
+    /// What the card calls it.
+    fn title(&self) -> &str {
+        self.mega_until.and_then(|_| state::mega(&self.name)).map_or(&self.name, |m| m.title)
     }
 
     /// How it looks standing still.
@@ -560,15 +602,37 @@ impl Walker {
         unsafe { self.make_canvas(self.pet.w, self.pet.h) };
     }
 
-    /// Returns the old name.
-    fn finish_evolving(&mut self) -> String {
-        let Some(e) = self.evolving.take() else { return self.name.clone() };
-        state::carry_xp(self.brain.xp, &e.into);
-        self.brain.set_name(&e.into);
-        self.shiny = state::is_shiny(&e.into);
+    /// Start the scene that ends in `into`. False if there is no art for it.
+    fn transform(&mut self, into: Form) -> bool {
+        let scale = self.brain.scale as usize;
+        let art = match &into {
+            Form::Evolved(name) => sprite::load(name, scale),
+            Form::Mega => sprite::load_mega(&self.name, scale),
+            Form::Normal => sprite::load(&self.name, scale),
+        };
+        let Ok(pet) = art else { return false };
+        unsafe { self.make_canvas(self.pet.w.max(pet.w), self.pet.h.max(pet.h)) };
+        self.evolving = Some(Evolving { since: Instant::now(), into, pet });
+        true
+    }
+
+    /// Returns what to announce.
+    fn finish_evolving(&mut self) -> Option<String> {
+        let e = self.evolving.take()?;
+        let news = match e.into {
+            Form::Evolved(into) => {
+                state::carry_xp(self.brain.xp, &into);
+                self.brain.set_name(&into);
+                self.shiny = state::is_shiny(&into);
+                let old = std::mem::replace(&mut self.name, into);
+                Some(format!("{old} evolved into {}!", self.name))
+            }
+            Form::Mega => { self.mega_until = Some(Instant::now() + MEGA_TIME); None }
+            Form::Normal => { self.mega_until = None; None }
+        };
         self.wear(e.pet, self.brain.scale as usize);
         self.brain.cheer();
-        std::mem::replace(&mut self.name, e.into)
+        news
     }
 }
 
@@ -767,7 +831,7 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
     let (out, clicked) = with_app(|a| {
         a.hide_card();
         a.save_xp();
-        let clicked = a.party.iter().find(|w| w.hwnd == clicked).map(|w| w.name.clone());
+        let clicked = a.party.iter().find(|w| w.hwnd == clicked).map(|w| (w.name.clone(), w.mega_until.is_some()));
         (a.names_out(), clicked)
     }).unwrap_or_default();
     unsafe {
@@ -786,9 +850,24 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
             let label = format!("{star}{} Lv. {}", name.replace('&', "&&"), state::level(state::load_xp(name)));
             AppendMenuW(root, flags, MENU_PETS + i, wide(&label).as_ptr());
         };
-        if let Some(name) = clicked.as_ref().filter(|_| out.len() > 1) {
-            AppendMenuW(root, MF_STRING, MENU_HOME, wide(&format!("Send {} home", name.replace('&', "&&"))).as_ptr());
-            AppendMenuW(root, MF_SEPARATOR, 0, null());
+        if let Some((name, is_mega)) = &clicked {
+            let mega = state::mega(name);
+            if let Some(mega) = &mega {
+                let ready = state::level(state::load_xp(name)) >= state::MEGA_LEVEL;
+                let action = if mega.is_primal() { "Primal Reversion" } else { "Mega Evolve" };
+                let label = match (is_mega, ready) {
+                    (true, _) => "Change back".to_owned(),
+                    (_, true) => action.to_owned(),
+                    _ => format!("{action} (from Lv. {})", state::MEGA_LEVEL),
+                };
+                AppendMenuW(root, MF_STRING | if *is_mega || ready { 0 } else { MF_GRAYED }, MENU_MEGA, wide(&label).as_ptr());
+            }
+            if out.len() > 1 {
+                AppendMenuW(root, MF_STRING, MENU_HOME, wide(&format!("Send {} home", name.replace('&', "&&"))).as_ptr());
+            }
+            if mega.is_some() || out.len() > 1 {
+                AppendMenuW(root, MF_SEPARATOR, 0, null());
+            }
         }
         // A long list belongs in the Pokédex; keep just the ones that are out.
         (0..names.len()).filter(|i| names.len() <= 8 || out.contains(&names[*i])).for_each(add_pet);
@@ -819,7 +898,8 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
                 }
             }
             MENU_QUIT => { DestroyWindow(host); }
-            MENU_HOME => toggle(&clicked.unwrap_or_default()),
+            MENU_HOME => toggle(&clicked.unwrap_or_default().0),
+            MENU_MEGA => { with_app(|a| a.mega_evolve(&clicked.unwrap_or_default().0)); }
             n => toggle(&names[n - MENU_PETS]),
         }
     }
@@ -864,7 +944,7 @@ unsafe fn start_with_windows(key: PCWSTR, on: bool) -> bool {
 const CARD_DELAY: u128 = 300;
 
 fn card_size(name: &str, dpi: i32) -> (i32, i32) {
-    (250 * dpi / 96, if state::evolution(name).is_some() { 94 } else { 72 } * dpi / 96)
+    (250 * dpi / 96, if state::evolution(name).is_some() || state::mega(name).is_some() { 94 } else { 72 } * dpi / 96)
 }
 
 unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -877,7 +957,7 @@ unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         with_app(|a| {
             let hover = a.hover?;
             let p = a.party.iter().find(|w| w.hwnd == hover.0)?;
-            draw_card(dc, GetDpiForWindow(hwnd) as i32, &p.name, p.shiny, p.brain.xp, accent(&p.pet));
+            draw_card(dc, GetDpiForWindow(hwnd) as i32, &p.name, p.title(), p.shiny, p.brain.xp, accent(&p.pet));
             Some(())
         });
         EndPaint(hwnd, &ps);
@@ -885,7 +965,7 @@ unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, shiny: bool, xp: u32, accent: u32) {
+unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, title: &str, shiny: bool, xp: u32, accent: u32) {
     let s = |n: i32| n * dpi / 96;
     let (w, h) = card_size(name, dpi);
     let (pad, right) = (s(14), w - s(14));
@@ -896,7 +976,7 @@ unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, shiny: bool, xp: u32, accent:
     };
     fill(0, 0, w, h, BACK);
     let star = if shiny { "\u{2605} " } else { "" };
-    write(&format!("{star}{name}"), right - s(62), 9, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
+    write(&format!("{star}{title}"), right - s(62), 9, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
     write(&format!("Lv. {}", state::level(xp)), right, 9, 16, FW_SEMIBOLD, accent, DT_RIGHT);
     fill(pad, s(39), right, s(45), PANEL);
     fill(pad, s(39), pad + (right - pad) * got as i32 / need as i32, s(45), accent);
@@ -904,6 +984,15 @@ unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, shiny: bool, xp: u32, accent:
     if let Some((into, at)) = state::evolution(name) {
         let when = if state::level(xp) >= at { "at the next level".to_owned() } else { format!("at Lv. {at}") };
         write(&format!("Evolves into {into} {when}"), right, 68, 12, FW_NORMAL, TEXT, DT_LEFT);
+    } else if let Some(mega) = state::mega(name) {
+        let note = if title != name {
+            "Right-click to change it back".to_owned()
+        } else if state::level(xp) >= state::MEGA_LEVEL {
+            format!("Right-click for {}", mega.title)
+        } else {
+            format!("Can become {} at Lv. {}", mega.title, state::MEGA_LEVEL)
+        };
+        write(&note, right, 68, 12, FW_NORMAL, TEXT, DT_LEFT);
     }
 }
 
@@ -1041,7 +1130,7 @@ mod tests {
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let (bitmap, bits) = canvas(dc, w, h);
-            draw_card(dc, 96, "Charmander", false, 305, 0x3070f0);
+            draw_card(dc, 96, "Charmander", "Charmander", false, 305, 0x3070f0);
             GdiFlush();
             let row = std::slice::from_raw_parts(bits.add((w * 42) as usize), w as usize);
             assert_eq!(row.iter().filter(|p| **p & 0xffffff == 0xf07030).count() as i32, (w - 28) / 2);

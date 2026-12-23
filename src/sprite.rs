@@ -132,6 +132,11 @@ pub fn packs_dir() -> PathBuf {
     home().join("pets")
 }
 
+/// Holds the sheets of a pet's Mega form.
+pub fn mega_dir(name: &str) -> PathBuf {
+    packs_dir().join(name).join("mega")
+}
+
 /// Most pets out at once.
 pub const PARTY: usize = 6;
 
@@ -164,6 +169,10 @@ pub fn load(name: &str, scale: usize) -> Result<Pet, String> {
         return Err(format!("There is no pet called \"{name}\"."));
     }
     load_pack(&packs_dir().join(name)).map(|p| p.finish(scale)).map_err(|e| format!("{name}: {e}"))
+}
+
+pub fn load_mega(name: &str, scale: usize) -> Result<Pet, String> {
+    load_pack(&mega_dir(name)).map(|p| p.finish(scale)).map_err(|e| format!("{name}: {e}"))
 }
 
 /// A tiny synthetic pet for tests that need a Pet without network or disk packs.

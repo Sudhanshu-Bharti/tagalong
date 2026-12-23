@@ -36,6 +36,18 @@ pub fn fetch(query: &str, shiny: Option<bool>) -> Result<String, String> {
     Ok(name)
 }
 
+/// Returns the name of the Mega form.
+pub fn fetch_mega(name: &str) -> Result<String, String> {
+    let (Some((id, _)), Some(mega)) = (pokedex::lookup(name), state::mega(name)) else {
+        return Err(format!("{name} has no Mega form."));
+    };
+    let shiny = mega.shiny && state::is_shiny(name);
+    let url = format!("{BASE}/{id:04}/{:04}{}", mega.form, if shiny { "/0001" } else { "" });
+    let files = download(&Session::open()?, &url)?;
+    install(&sprite::mega_dir(name), &files, shiny).map_err(|e| format!("Could not save {}: {e}", mega.title))?;
+    Ok(mega.title.to_owned())
+}
+
 type Files = Vec<(String, Vec<u8>)>;
 
 /// Everything goes to memory first, so a dropped connection never leaves half a Pokémon behind.

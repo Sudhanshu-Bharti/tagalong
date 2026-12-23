@@ -38,6 +38,82 @@ pub fn carry_xp(xp: u32, into: &str) {
     save_xp(into, xp.max(load_xp(into)));
 }
 
+/// A Pokémon can Mega Evolve from this level on.
+pub const MEGA_LEVEL: u16 = 50;
+
+/// A stronger look a pet can take on for a while.
+pub struct Mega {
+    /// Its folder on SpriteCollab.
+    pub form: u32,
+    /// Shiny art exists too.
+    pub shiny: bool,
+    pub title: &'static str,
+}
+
+impl Mega {
+    pub fn is_primal(&self) -> bool {
+        self.title.starts_with("Primal")
+    }
+}
+
+pub fn mega(name: &str) -> Option<Mega> {
+    MEGAS.iter().find(|m| m.0 == name).map(|&(_, form, shiny, title)| Mega { form, shiny, title })
+}
+
+/// Whether its Mega form is downloaded, in the colours it needs.
+pub fn has_mega_art(name: &str) -> bool {
+    let dir = sprite::mega_dir(name);
+    let shiny = is_shiny(name) && mega(name).is_some_and(|m| m.shiny);
+    dir.join("AnimData.xml").is_file() && dir.join("shiny").is_file() == shiny
+}
+
+// (name, form, has shiny art, title). Every Mega and Primal form that SpriteCollab can make walk.
+const MEGAS: &[(&str, u32, bool, &str)] = &[
+    ("Charizard", 1, true, "Mega Charizard X"),
+    ("Alakazam", 1, true, "Mega Alakazam"),
+    ("Slowbro", 2, true, "Mega Slowbro"),
+    ("Gengar", 1, true, "Mega Gengar"),
+    ("Kangaskhan", 1, true, "Mega Kangaskhan"),
+    ("Aerodactyl", 1, true, "Mega Aerodactyl"),
+    ("Mewtwo", 2, true, "Mega Mewtwo Y"),
+    ("Steelix", 1, true, "Mega Steelix"),
+    ("Skarmory", 1, false, "Mega Skarmory"),
+    ("Houndoom", 1, true, "Mega Houndoom"),
+    ("Tyranitar", 1, false, "Mega Tyranitar"),
+    ("Sceptile", 1, true, "Mega Sceptile"),
+    ("Gardevoir", 1, true, "Mega Gardevoir"),
+    ("Sableye", 1, true, "Mega Sableye"),
+    ("Mawile", 1, true, "Mega Mawile"),
+    ("Medicham", 1, false, "Mega Medicham"),
+    ("Manectric", 1, true, "Mega Manectric"),
+    ("Sharpedo", 1, true, "Mega Sharpedo"),
+    ("Camerupt", 1, true, "Mega Camerupt"),
+    ("Altaria", 1, true, "Mega Altaria"),
+    ("Banette", 1, true, "Mega Banette"),
+    ("Absol", 1, true, "Mega Absol"),
+    ("Glalie", 1, true, "Mega Glalie"),
+    ("Latias", 1, true, "Mega Latias"),
+    ("Latios", 1, true, "Mega Latios"),
+    ("Kyogre", 1, true, "Primal Kyogre"),
+    ("Groudon", 1, true, "Primal Groudon"),
+    ("Rayquaza", 1, true, "Mega Rayquaza"),
+    ("Lopunny", 1, true, "Mega Lopunny"),
+    ("Lucario", 1, true, "Mega Lucario"),
+    ("Gallade", 1, true, "Mega Gallade"),
+    ("Dialga", 2, false, "Primal Dialga"),
+    ("Darkrai", 2, false, "Mega Darkrai"),
+    ("Excadrill", 1, true, "Mega Excadrill"),
+    ("Scrafty", 1, true, "Mega Scrafty"),
+    ("Eelektross", 1, true, "Mega Eelektross"),
+    ("Dragalge", 1, true, "Mega Dragalge"),
+    ("Hawlucha", 1, true, "Mega Hawlucha"),
+    ("Zygarde-50", 5, true, "Mega Zygarde"),
+    ("Diancie", 1, true, "Mega Diancie"),
+    ("Drampa", 1, true, "Mega Drampa"),
+    ("Zeraora", 1, true, "Mega Zeraora"),
+    ("Tatsugiri-curly", 3, true, "Mega Tatsugiri"),
+];
+
 // (from, to, level), from PokeAPI. Evolutions without a level in the games get a made-up one.
 // shortcut: one path each, so Eevee always becomes Vaporeon; add a choice when someone wants the others.
 const EVOLUTIONS: &[(&str, &str, u16)] = &[
@@ -505,6 +581,16 @@ mod tests {
                 assert_eq!(crate::pokedex::lookup(name).map(|p| p.1).as_deref(), Some(*name));
             }
         }
+    }
+
+    #[test]
+    fn megas_are_known_pokemon_that_do_not_evolve_further() {
+        for (name, ..) in MEGAS {
+            assert_eq!(crate::pokedex::lookup(name).map(|p| p.1).as_deref(), Some(*name));
+            // Evolving while Mega would leave the pet with the wrong look.
+            assert!(evolution(name).is_none(), "{name}");
+        }
+        assert!(mega("Groudon").unwrap().is_primal() && !mega("Lucario").unwrap().is_primal());
     }
 
     #[test]
