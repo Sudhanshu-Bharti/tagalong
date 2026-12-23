@@ -51,14 +51,17 @@ pub struct RawPet {
     pub walk_right: Anim,
     pub idle: Anim,
     pub sleep: Anim,
+    pub emotes: Vec<Anim>,
 }
 
 /// Every frame has the same size, with the feet on the bottom row.
 pub struct Pet {
     pub w: usize,
     pub h: usize,
-    /// Indexed by `brain::Pose`.
+    /// [0..4] indexed by core `brain::Pose` variants.
     pub anims: [Anim; 4],
+    /// Extra animations played as random emotes.
+    pub emotes: Vec<Anim>,
 }
 
 impl RawPet {
@@ -66,13 +69,14 @@ impl RawPet {
         let left = self.walk_left.unwrap_or_else(|| Anim {
             frames: self.walk_right.frames.iter().map(|(f, ms)| (f.mirrored(), *ms)).collect(),
         });
-        let mut anims = [left, self.walk_right, self.idle, self.sleep];
+        let mut all: Vec<Anim> = vec![left, self.walk_right, self.idle, self.sleep];
+        all.extend(self.emotes);
 
         // Trim padding, but keep each frame's centre column so poses do not jump sideways.
-        let boxes = anims.each_ref().map(bounds);
+        let boxes: Vec<Bounds> = all.iter().map(|a| bounds(a)).collect();
         let half = boxes.iter().map(|b| b.half).max().unwrap().max(1);
         let h = boxes.iter().map(|b| b.bottom - b.top).max().unwrap().max(1);
-        for (anim, b) in anims.iter_mut().zip(&boxes) {
+        for (anim, b) in all.iter_mut().zip(&boxes) {
             for (f, _) in &mut anim.frames {
                 let mut out = Frame::new(half * 2 * scale, h * scale);
                 for (i, px) in out.px.iter_mut().enumerate() {
@@ -88,7 +92,9 @@ impl RawPet {
                 *f = out;
             }
         }
-        Pet { w: half * 2 * scale, h: h * scale, anims }
+        let mut iter = all.into_iter();
+        let anims = [iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap()];
+        Pet { w: half * 2 * scale, h: h * scale, anims, emotes: iter.collect() }
     }
 }
 
@@ -154,7 +160,7 @@ pub fn load(name: &str, scale: usize) -> Result<Pet, String> {
 pub fn test_pet() -> Pet {
     let frame = |c: u32| Frame { w: 4, h: 4, px: vec![c; 16] };
     let anim = |c| Anim { frames: vec![(frame(c), 200), (frame(c), 200)] };
-    Pet { w: 4, h: 4, anims: [anim(0xff0000ff), anim(0xff00ff00), anim(0xffff0000), anim(0xff808080)] }
+    Pet { w: 4, h: 4, anims: [anim(0xff0000ff), anim(0xff00ff00), anim(0xffff0000), anim(0xff808080)], emotes: vec![anim(0xffaabb00)] }
 }
 
 fn load_pack(dir: &Path) -> Result<RawPet, String> {
@@ -169,7 +175,11 @@ fn load_pack(dir: &Path) -> Result<RawPet, String> {
     let idle = first("Idle")
         .unwrap_or_else(|_| Anim { frames: vec![(walk_right.frames[0].0.clone(), 1000)] });
     let sleep = first("Sleep").unwrap_or_else(|_| idle.clone());
-    Ok(RawPet { walk_left, walk_right, idle, sleep })
+    let mut emotes = Vec::new();
+    for name in ["Attack", "Charge", "Shoot", "Strike", "Swing", "Double", "Rotate", "Hop", "Hurt", "Faint"] {
+        if let Ok(a) = first(name) { emotes.push(a); }
+    }
+    Ok(RawPet { walk_left, walk_right, idle, sleep, emotes })
 }
 
 /// One `Anim` per facing direction.

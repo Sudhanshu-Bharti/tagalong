@@ -8,6 +8,7 @@ pub enum Pose {
     WalkRight,
     Idle,
     Sleep,
+    Emote,
 }
 
 /// Longest nap between ticks; the platform uses each tick to notice full-screen apps.
@@ -24,12 +25,15 @@ pub struct Brain {
     /// Screen pixels per art pixel, so speeds look the same on every display.
     pub scale: f32,
     seed: u32,
+    emote_idx: usize,
+    n_emotes: usize,
 }
 
 impl Brain {
-    pub fn new(seed: u32, scale: f32, width: f32, floor: f32) -> Self {
+    pub fn new(seed: u32, scale: f32, width: f32, floor: f32, n_emotes: usize) -> Self {
         let mut b = Brain {
-            x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0, scale, seed: seed | 1,
+            x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0,
+            scale, seed: seed | 1, emote_idx: 0, n_emotes,
         };
         b.x = b.rand(0, width.max(1.0) as u32) as f32;
         b
@@ -71,16 +75,30 @@ impl Brain {
         }
     }
 
-    /// Clicked: wake up and hop.
+    /// Clicked: wake up and hop, playing a random emote if available.
     pub fn poke(&mut self) {
-        self.set(Pose::Idle, 2500);
+        if self.n_emotes > 0 {
+            self.emote_idx = (self.emote_idx + 1) % self.n_emotes;
+            self.set(Pose::Emote, 1500);
+        } else {
+            self.set(Pose::Idle, 2500);
+        }
         if self.vy == 0.0 {
             self.vy = -90.0 * self.scale;
         }
     }
 
+    fn anim<'a>(&self, pet: &'a Pet) -> &'a crate::sprite::Anim {
+        if self.pose == Pose::Emote && !pet.emotes.is_empty() {
+            &pet.emotes[self.emote_idx % pet.emotes.len()]
+        } else {
+            let i = if self.pose == Pose::Emote { Pose::Idle as usize } else { self.pose as usize };
+            &pet.anims[i]
+        }
+    }
+
     pub fn frame(&self, pet: &Pet) -> usize {
-        pet.anims[self.pose as usize].at(self.anim_ms).0
+        self.anim(pet).at(self.anim_ms).0
     }
 
     /// How long the platform can sleep before anything visible changes.
@@ -90,7 +108,7 @@ impl Brain {
         }
         match self.pose {
             Pose::WalkLeft | Pose::WalkRight => 33,
-            _ => pet.anims[self.pose as usize].at(self.anim_ms).1.min(self.pose_left).clamp(16, MAX_WAIT),
+            _ => self.anim(pet).at(self.anim_ms).1.min(self.pose_left).clamp(16, MAX_WAIT),
         }
     }
 
@@ -99,8 +117,12 @@ impl Brain {
     }
 
     fn next_pose(&mut self) {
-        let (pose, ms) = match (self.pose, self.rand(0, 8)) {
+        let (pose, ms) = match (self.pose, self.rand(0, 10)) {
             (Pose::Idle, 0 | 1) => (Pose::Sleep, self.rand(20_000, 60_000)),
+            (Pose::Idle, 2 | 3) if self.n_emotes > 0 => {
+                self.emote_idx = self.rand(0, self.n_emotes as u32) as usize;
+                (Pose::Emote, self.rand(1_500, 4_000))
+            }
             (Pose::Idle, n) => (if n % 2 == 0 { Pose::WalkLeft } else { Pose::WalkRight }, self.rand(4_000, 14_000)),
             _ => (Pose::Idle, self.rand(4_000, 12_000)),
         };
@@ -127,24 +149,26 @@ mod tests {
     #[test]
     fn an_hour_of_roaming_stays_on_screen_and_uses_every_pose() {
         let pet = crate::sprite::test_pet();
-        let mut b = Brain::new(42, 2.0, 800.0, 1000.0);
-        let (mut ms, mut ticks, mut seen) = (0, 0, [false; 4]);
+        let mut b = Brain::new(42, 2.0, 800.0, 1000.0, pet.emotes.len());
+        let (mut ms, mut ticks) = (0, 0);
+        let (mut seen_core, mut seen_emote) = ([false; 4], false);
         while ms < 3_600_000 {
             let wait = b.wait(&pet, 1000.0);
             assert!((16..=MAX_WAIT).contains(&wait));
             b.step(wait, 800.0, 1000.0);
             assert!((0.0..=800.0).contains(&b.x) && b.y == 1000.0);
-            seen[b.pose as usize] = true;
+            if b.pose == Pose::Emote { seen_emote = true; } else { seen_core[b.pose as usize] = true; }
             ms += wait;
             ticks += 1;
         }
-        assert_eq!(seen, [true; 4]);
+        assert_eq!(seen_core, [true; 4]);
+        assert!(seen_emote, "emote was never used");
         assert!(ticks < 3600 * 20, "too many wake-ups: {ticks}");
     }
 
     #[test]
     fn follows_the_taskbar_and_lands_after_a_hop() {
-        let mut b = Brain::new(1, 2.0, 800.0, 1078.0);
+        let mut b = Brain::new(1, 2.0, 800.0, 1078.0, 0);
         let settle = |b: &mut Brain, floor: f32| (0..200).for_each(|_| b.step(16, 800.0, floor));
         settle(&mut b, 1020.0);
         assert_eq!(b.y, 1020.0);

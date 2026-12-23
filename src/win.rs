@@ -115,7 +115,7 @@ pub fn run(name: &str) {
         let mut app = App {
             hwnd,
             name,
-            brain: Brain::new(seed, scale as f32, screen - pet.w as f32, floor),
+            brain: Brain::new(seed, scale as f32, screen - pet.w as f32, floor, pet.emotes.len()),
             pet,
             dc: CreateCompatibleDC(null_mut()),
             bitmap: null_mut(),

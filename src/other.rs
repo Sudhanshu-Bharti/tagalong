@@ -82,7 +82,7 @@ impl ApplicationHandler for App {
         let context = Context::new(window.clone()).expect("no drawing context");
         let surface = Surface::new(&context, window.clone()).expect("no drawing surface");
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
-        let brain = Brain::new(seed, scale as f32, screen.1 - pet.w as f32, screen.2);
+        let brain = Brain::new(seed, scale as f32, screen.1 - pet.w as f32, screen.2, pet.emotes.len());
         let mut live = Live { window, surface, pet, brain, screen, last_tick: Instant::now(), shown: None };
         live.fit();
         self.live = Some(live);
