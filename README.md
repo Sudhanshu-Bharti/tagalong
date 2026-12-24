@@ -4,19 +4,29 @@ Tiny Pokémon that walk along your Windows taskbar, battle wild ones and grow wi
 
 ![Lucario battles a wild Gengar above the taskbar, then catches it with a Pokéball](assets/battle.gif)
 
-**[Download for Windows](https://github.com/Sudhanshu-Bharti/tagalong/releases/latest/download/tagalong.exe)** · one small file, nothing to install · [all versions](https://github.com/Sudhanshu-Bharti/tagalong/releases)
-
 - **Wild Pokémon** walk in as shadows. Battle them, throw a Pokéball, and they join you.
 - **984 to collect**, from all nine generations. Some are shiny, some only come out at night.
 - **They grow**: levels, evolutions, and Mega Evolution from level 50.
 - **They stay out of the way**: no sounds or notifications, hidden during full-screen apps, and about 1% of
   one processor core for four pets.
 
-Run `tagalong.exe` and Pikachu comes out. Everything else is in the Pokéball icon next to the clock.
+## Install on Windows
 
-> Windows may say it does not know this app, because the download is not signed. Choose **More info**,
-> then **Run anyway**. Versions after v0.7.0 are built by GitHub from this code, and you can check yours
-> with `gh attestation verify tagalong.exe --repo Sudhanshu-Bharti/tagalong`.
+Open **Terminal** or **PowerShell** from the Start menu, paste this line and press Enter:
+
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/Sudhanshu-Bharti/tagalong/main/install.ps1 | iex"
+```
+
+It downloads the latest version, adds it to the Start menu and starts it. No administrator rights
+needed. Run the same line again to update; your pets and XP are kept.
+[See what the script does](install.ps1), or [download the program yourself](https://github.com/Sudhanshu-Bharti/tagalong/releases/latest/download/tagalong.exe).
+
+Pikachu comes out first. Everything else is in the Pokéball icon next to the clock.
+
+> If you download the program yourself, Windows may say it does not know it, because it is not signed.
+> Choose **More info**, then **Run anyway**. GitHub builds every version after v0.7.0 from this code; check
+> yours with `gh attestation verify tagalong.exe --repo Sudhanshu-Bharti/tagalong`.
 
 ## Pokédex
 
@@ -70,6 +80,20 @@ macOS and Linux have a simple version: pets that walk along the bottom of the sc
 | System tray icon | yes (Pokéball) | no |
 | Walks on the taskbar | yes | no, on the screen edge |
 | Hides for full-screen apps and when locked | yes, and earns no XP meanwhile | no |
+
+## Uninstall
+
+In PowerShell:
+
+```powershell
+taskkill /IM tagalong.exe
+Start-Sleep 2
+Remove-Item "$env:LOCALAPPDATA\Programs\tagalong" -Recurse
+Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\tagalong.lnk"
+Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run tagalong -ErrorAction SilentlyContinue
+```
+
+Your pets stay in the `.tagalong` folder in your user folder. Delete it too if you do not want them back.
 
 ## Building it yourself
 
