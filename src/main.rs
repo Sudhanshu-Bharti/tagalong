@@ -6,9 +6,12 @@ mod brain;
 #[cfg(windows)]
 mod dex;
 mod fetch;
+mod items;
 mod pokedex;
 mod sprite;
 mod state;
+#[cfg(windows)]
+mod update;
 mod wild;
 
 #[cfg_attr(windows, path = "win.rs")]

@@ -2,8 +2,8 @@
 //! It draws only what changes, and frees everything when closed.
 
 use crate::{
-    platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, fill, new_font, pokeball_icon, wide, with_app, write},
-    pokedex,
+    platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, event, fill, new_font, pokeball_icon, wide, with_app, write},
+    items, pokedex,
     sprite::{self, Anim, Frame, SILHOUETTES_ACROSS, THUMB},
     state,
     wild::{self, Species},
@@ -27,6 +27,7 @@ struct Dex {
     buttons: [HWND; 4],
     /// Brings the shown one out, sends it home or tracks it.
     action: HWND,
+    bag: HWND,
     font: HFONT,
     /// Number and name. Pets the user made themselves come first, as number 0.
     all: Vec<(u32, String)>,
@@ -68,6 +69,7 @@ const ID_EDIT: i32 = 200;
 const ID_ACTION: i32 = 201;
 /// The first of the four filter buttons.
 const ID_FILTER: i32 = 210;
+const ID_BAG: i32 = 214;
 /// Read the collection and the party again.
 const WM_RELOAD: u32 = WM_APP;
 
@@ -194,6 +196,7 @@ pub fn show(host: HWND) {
         let buttons = std::array::from_fn(|i| child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_FILTER + i as i32));
         let grid = child(w!("tagalong_grid"), w!("Pok\u{e9}mon"), WS_VSCROLL, 0);
         let action = child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_ACTION);
+        let bag = child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_BAG);
         SetWindowTheme(grid, w!("DarkMode_Explorer"), null());
 
         let shapes = sprite::silhouettes();
@@ -204,7 +207,7 @@ pub fn show(host: HWND) {
         all.extend(pokedex::search(""));
         let has_shape = all.iter().map(|(id, _)| *id > 0 && shape(&shapes, *id).any(|solid| solid)).collect();
         DEX.set(Some(Dex {
-            hwnd, grid, edit, buttons, action,
+            hwnd, grid, edit, buttons, action, bag,
             font: null_mut(),
             species: wild::all_species(),
             list: Vec::new(),
@@ -218,7 +221,7 @@ pub fn show(host: HWND) {
             started: Instant::now(),
             links: Vec::new(),
             scroll: 0,
-            note: HINT.to_owned(),
+            note: event().map_or(HINT.to_owned(), |e| e.news()),
             tracked: None,
         }));
         use_font(dpi);
@@ -253,7 +256,7 @@ fn reload() {
         a.save_xp();
         a.names_out()
     }).unwrap_or_default();
-    let Some(shown) = with_dex(|d| {
+    let Some((shown, bag)) = with_dex(|d| {
         d.out = out;
         d.own = sprite::names().into_iter()
             .map(|n| {
@@ -269,8 +272,10 @@ fn reload() {
             .collect();
         d.pictures.clear();
         d.tracked = sprite::tracked();
-        d.shown
+        (d.shown, d.bag)
     }) else { return };
+    let things: u32 = items::all().iter().map(|i| i.1).sum();
+    unsafe { SetWindowTextW(bag, wide(&format!("Bag ({things})")).as_ptr()) };
     look_at(shown);
     search();
 }
@@ -419,7 +424,7 @@ unsafe fn use_font(dpi: i32) {
 }
 
 unsafe fn layout() {
-    let Some((hwnd, grid, edit, buttons, action)) = with_dex(|d| (d.hwnd, d.grid, d.edit, d.buttons, d.action)) else { return };
+    let Some((hwnd, grid, edit, buttons, action, bag)) = with_dex(|d| (d.hwnd, d.grid, d.edit, d.buttons, d.action, d.bag)) else { return };
     let (w, h, dpi) = client(hwnd);
     let s = |n: i32| n * dpi / 96;
     let (top, bottom) = (s(HEADER + PARTY_ROW), h - s(FOOTER));
@@ -429,7 +434,8 @@ unsafe fn layout() {
             MoveWindow(button, s(262 + 122 * i as i32), s(12), s(114), s(32), TRUE);
         }
         MoveWindow(grid, 0, top, (w - s(SIDE)).max(0), (bottom - top).max(0), TRUE);
-        MoveWindow(action, w - s(SIDE - 14), bottom - s(44), s(SIDE - 28), s(34), TRUE);
+        MoveWindow(action, w - s(SIDE - 14), bottom - s(44), s(SIDE - 28 - 100), s(34), TRUE);
+        MoveWindow(bag, w - s(14 + 94), bottom - s(44), s(94), s(34), TRUE);
     }
     scroll_by(0);
 }
@@ -475,6 +481,44 @@ unsafe fn choose(filter: usize) {
     }
 }
 
+/// Show what is in the bag. Things the shown pet can use can be chosen.
+unsafe fn open_bag() {
+    let Some((hwnd, button, name, out)) = with_dex(|d| {
+        let name = d.all[d.shown].1.clone();
+        (d.hwnd, d.bag, name.clone(), d.out.contains(&name))
+    }) else { return };
+    let (bag, stones) = (items::all(), state::stones(&name));
+    unsafe {
+        let menu = CreatePopupMenu();
+        for (i, (item, n)) in bag.iter().enumerate() {
+            let use_it = match *item {
+                items::CANDY => Some(format!("give {name} a level")),
+                items::ORAN => Some("used when a pet would faint".to_owned()),
+                items::RAZZ | items::GREAT | items::ULTRA => Some("right-click a beaten wild one".to_owned()),
+                stone => stones.iter().find(|s| s.0 == stone).map(|s| format!("evolve {name} into {}", s.1)),
+            };
+            let for_pet = *item == items::CANDY || stones.iter().any(|s| s.0 == *item);
+            let label = match use_it {
+                Some(_) if for_pet && !out => format!("{item} ×{n}: for pets that are out"),
+                Some(what) => format!("{item} ×{n}: {what}"),
+                None => format!("{item} ×{n}"),
+            };
+            AppendMenuW(menu, MF_STRING | if for_pet && out { 0 } else { MF_GRAYED }, i + 1, wide(&label).as_ptr());
+        }
+        if bag.is_empty() {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Empty. Beaten wild Pokémon drop things."));
+        }
+        let mut r = zeroed();
+        GetWindowRect(button, &mut r);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN, r.right, r.top, 0, hwnd, null()) as usize;
+        DestroyMenu(menu);
+        if picked > 0 && let Some(Some(answer)) = with_app(|a| a.use_item(&name, bag[picked - 1].0)) {
+            tell(&answer);
+        }
+    }
+    refresh();
+}
+
 /// The Pokémon whose picture around the grid is at this point.
 fn link(p: POINT) -> Option<usize> {
     with_dex(|d| d.links.iter().find(|(r, _)| unsafe { PtInRect(r, p) } != 0).map(|l| l.1)).flatten()
@@ -486,6 +530,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_COMMAND => match ((wp & 0xffff) as i32, (wp >> 16) as u32) {
                 (ID_EDIT, EN_CHANGE) => search_anew(),
                 (ID_ACTION, BN_CLICKED) => activate(),
+                (ID_BAG, BN_CLICKED) => open_bag(),
                 (id @ ID_FILTER..=213, BN_CLICKED) => choose((id - ID_FILTER) as usize),
                 (IDOK, _) => {
                     let focus = GetFocus();
@@ -556,14 +601,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // The main button, and filters that leave something out, stand out.
                 let on = match with_dex(|d| d.filter.get(filter).copied()).flatten() {
                     Some(choice) => choice > 0,
-                    None => text != "No sprite yet",
+                    None => item.CtlID as i32 == ID_ACTION && text != "No sprite yet",
                 };
                 let (back, front) = if on { (ACCENT, BACK) } else { (PANEL, TEXT) };
                 let mut r = item.rcItem;
                 fill(item.hDC, r, if item.itemState & ODS_FOCUS != 0 { TEXT } else { back });
                 InflateRect(&mut r, -2, -2);
                 fill(item.hDC, r, back);
-                if filter < 4 {
+                if item.CtlID as i32 >= ID_FILTER {
                     r.left += size(8);
                     r.right -= size(8);
                     write(item.hDC, "\u{25be}", r, size(13), FW_NORMAL, front, DT_RIGHT);
@@ -759,9 +804,11 @@ unsafe fn draw_frame(dc: HDC, px: &mut [u32], d: &mut Dex, w: i32, h: i32, dpi: 
 
         draw_panel(dc, d, &mut pictures, w, h, dpi);
 
-        let split = if d.note == HINT { w - s(290) } else { w - s(14) };
+        // Short notes leave room for the credit.
+        let short = d.note.len() <= HINT.len();
+        let split = if short { w - s(290) } else { w - s(14) };
         write(dc, &d.note, rect(s(14), h - s(FOOTER), split, h), s(12), FW_NORMAL, TEXT, DT_LEFT);
-        if d.note == HINT {
+        if short {
             write(dc, CREDIT, rect(split, h - s(FOOTER), w - s(14), h), s(11), FW_NORMAL, DIM, DT_RIGHT);
         }
         GdiFlush();
@@ -845,18 +892,23 @@ unsafe fn draw_panel(dc: HDC, d: &mut Dex, pictures: &mut Vec<(usize, i32, i32)>
         let mega = state::mega(&name);
         if line.len() > 1 && let Some(r) = part(82) {
             let cell = (right - left) / 3;
-            for (i, (stage, level)) in line.iter().enumerate() {
+            for (i, (stage, how)) in line.iter().enumerate() {
                 let Some(at) = d.all.iter().position(|(_, n)| n == stage) else { continue };
                 let r = RECT { left: r.left + cell * i as i32, right: r.left + cell * (i as i32 + 1), ..r };
                 let art = THUMB as i32 * (zoom(dpi) / 2).max(1);
                 pictures.push((at, r.left + (cell - art) / 2, r.bottom - s(32) - art));
                 let here = at == d.shown;
                 write(dc, stage, RECT { top: r.bottom - s(32), bottom: r.bottom - s(17), ..r }, s(11), if here { FW_SEMIBOLD } else { FW_NORMAL }, if here { TEXT } else { DIM }, DT_CENTER);
-                if *level > 0 {
-                    write(dc, &format!("Lv. {level}"), RECT { top: r.bottom - s(18), bottom: r.bottom - s(4), ..r }, s(11), FW_NORMAL, DIM, DT_CENTER);
+                if !how.is_empty() {
+                    write(dc, how, RECT { top: r.bottom - s(18), bottom: r.bottom - s(4), ..r }, s(11), FW_NORMAL, DIM, DT_CENTER);
                 }
                 d.links.push((r, at));
             }
+        }
+        let stones: Vec<_> = state::stones(&name).iter().map(|s| s.0.trim_end_matches(" Stone")).collect();
+        if !stones.is_empty() && let Some(r) = part(18) {
+            let text = if stones.len() > 2 { format!("{} different stones make it evolve", stones.len()) } else { format!("Evolves by stone: {}", stones.join(" or ")) };
+            write(dc, &text, r, s(12), FW_NORMAL, DIM, DT_LEFT);
         }
         if let Some(mega) = mega && let Some(r) = part(18) {
             let done = d.own.get(&name).is_some_and(|o| o.mega);

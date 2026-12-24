@@ -7,8 +7,9 @@ Tiny Pokémon that walk along your Windows taskbar, battle wild ones and grow wi
 - **Wild Pokémon** walk in as shadows. Battle them, throw a Pokéball, and they join you.
 - **984 to collect**, from all nine generations. Some are shiny, some only come out at night.
 - **They grow**: levels, evolutions, and Mega Evolution from level 50.
-- **They stay out of the way**: no sounds or notifications, hidden during full-screen apps, and about 1% of
-  one processor core for four pets.
+- **They find things**: evolution stones, better balls, berries and Rare Candies.
+- **They stay out of the way**: no sounds, just a small message when one grows. They hide during full-screen
+  apps, and four pets take about 1% of one processor core.
 
 ## Install on Windows
 
@@ -19,10 +20,14 @@ powershell -c "irm https://raw.githubusercontent.com/Sudhanshu-Bharti/tagalong/m
 ```
 
 It downloads the latest version, adds it to the Start menu and starts it. No administrator rights
-needed. Run the same line again to update; your pets and XP are kept.
+needed.
 [See what the script does](install.ps1), or [download the program yourself](https://github.com/Sudhanshu-Bharti/tagalong/releases/latest/download/tagalong.exe).
 
 Pikachu comes out first. Everything else is in the Pokéball icon next to the clock.
+
+**Updates:** when there is a newer version, the tray icon menu has "Update to …" at the top. Click it, and
+tagalong restarts as the new version. v0.8.0 and older do not have this yet: run the line above again instead. Either way, your pets and
+XP are kept. To know about new versions, tagalong asks GitHub once a day; it sends nothing about you or your pets.
 
 > If you download the program yourself, Windows may say it does not know it, because it is not signed.
 > Choose **More info**, then **Run anyway**. GitHub builds every version after v0.7.0 from this code; check
@@ -46,8 +51,31 @@ after two minutes if you ignore it.
    another one closer to choose that one. Types, stats and levels decide, as in the games.
 2. If your pet wins, it earns XP, and you can throw up to three Pokéballs by clicking.
 3. Rare Pokémon break free more often. Ghost and Dark types only come out from 8 pm to 6 am.
+4. Two out of three beaten ones drop something for your bag.
 
 Its level is close to that of your strongest pet that is out.
+
+## Bag (Windows)
+
+The bag is next to the main button in the Pokédex.
+
+| | |
+|---|---|
+| Evolution stones | choose what a pet becomes, at any level. Eevee has eight choices and evolves only this way |
+| Rare Candy | one level up |
+| Oran Berry | gets your pet back up when it would lose, once per battle |
+| Razz Berry | makes a beaten wild Pokémon easier to catch |
+| Great and Ultra Ball | hold 1.5 times and twice as often as a Pokéball |
+
+Choose stones and candies in the bag, with a pet that is out selected. Right-click a beaten wild Pokémon for
+the last three.
+
+## Special days (Windows)
+
+- One day a week, Monday to Friday, a legendary Pokémon is around. About every second visitor is one, until you beat one.
+- Every weekend, one type turns up more often.
+
+The Pokédex says so at the bottom when you open it.
 
 ## Levels
 
@@ -75,11 +103,18 @@ macOS and Linux have a simple version: pets that walk along the bottom of the sc
 | Send a pet home | right-click it | no |
 | Mega Evolve | right-click a pet at Lv. 50 | no |
 | Get new ones | catch them | `tagalong fetch <name>` |
+| Items and special days | yes | no |
+| Update from the menu | yes | no |
 | Start with the computer | tray icon menu | no |
 | Quit | tray icon menu | middle-click |
 | System tray icon | yes (Pokéball) | no |
 | Walks on the taskbar | yes | no, on the screen edge |
 | Hides for full-screen apps and when locked | yes, and earns no XP meanwhile | no |
+
+## Problems and ideas
+
+Tray icon → Report a problem… opens a short form on GitHub, where you need an account. Ideas are
+[welcome too](https://github.com/Sudhanshu-Bharti/tagalong/issues/new/choose).
 
 ## Uninstall
 
@@ -136,6 +171,8 @@ either eight rows (row 3 faces right, row 7 faces left) or one row that faces ri
 - `fetch.rs`: downloads from SpriteCollab
 - `state.rs`: XP, levels, shinies and evolutions
 - `wild.rs`: rules for wild Pokémon, battles and catching; no OS calls
+- `items.rs`: the bag and what is found after battles
+- `update.rs`: newer versions from GitHub
 - `encounter.rs`: wild Pokémon on screen on Windows
 - `dex.rs`: the Pokédex window on Windows
 - `win.rs`: native Windows window; `other.rs`: macOS and Linux via winit
@@ -150,4 +187,4 @@ Creatures or The Pokémon Company. Pokémon and its characters are their tradema
   CC BY-NC 4.0, so not for commercial use. They are downloaded when needed. Only the silhouettes and the
   pictures on this page, made from them, are in this repository, under the same licence. About 40 of the
   1025 Pokémon have no sprites there yet.
-- Types, stats and catch rates (`src/species.csv`) come from [PokeAPI](https://pokeapi.co).
+- Types, stats, catch rates (`src/species.csv`) and evolution stones come from [PokeAPI](https://pokeapi.co).

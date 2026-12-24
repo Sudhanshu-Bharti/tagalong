@@ -27,6 +27,12 @@ pub fn fetch(query: &str, shiny: Option<bool>) -> Result<String, String> {
     Ok(name)
 }
 
+/// Any file, for the updates.
+#[cfg(windows)]
+pub fn get(url: &str) -> Result<Vec<u8>, String> {
+    Session::open()?.download(url)
+}
+
 /// The sheets, and whether they are shiny.
 fn art(id: u32, shiny: Option<bool>) -> Result<(Files, bool), String> {
     let session = Session::open()?;

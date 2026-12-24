@@ -158,9 +158,18 @@ pub fn wild_dir() -> PathBuf {
     home().join("wild")
 }
 
+/// A small file next to the pets. Empty if it is missing.
+pub fn read(file: &str) -> String {
+    fs::read_to_string(home().join(file)).unwrap_or_default()
+}
+
+pub fn write(file: &str, text: &str) -> bool {
+    fs::write(home().join(file), text).is_ok()
+}
+
 /// The Pokémon the user is looking for.
 pub fn tracked() -> Option<String> {
-    fs::read_to_string(home().join("tracked")).ok().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty())
+    Some(read("tracked").trim().to_owned()).filter(|n| !n.is_empty())
 }
 
 pub fn track(name: Option<&str>) {

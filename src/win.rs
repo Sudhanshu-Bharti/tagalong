@@ -2,8 +2,8 @@
 //! The compositor blends the pets, clicks on their transparent pixels fall through,
 //! and they never take focus. Between ticks the thread is asleep.
 
-use crate::{brain::{Brain, Event, Pose}, sprite::{self, Frame, Pet}, dex, state};
-use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::Mutex, time::{Duration, Instant}};
+use crate::{brain::{Brain, Event, Pose}, sprite::{self, Frame, Pet}, dex, items, state, update::{self, Update}};
+use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::{Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -17,6 +17,7 @@ use windows_sys::{
 
 #[path = "encounter.rs"]
 mod encounter;
+pub use encounter::event;
 use encounter::Wild;
 
 #[link(name = "user32")]
@@ -42,6 +43,8 @@ pub struct App {
     /// Time until a wild Pokémon turns up.
     next_wild: u32,
     seed: u32,
+    /// A pet, the stone it gets and what it becomes, once that is downloaded.
+    stone: Option<(String, &'static str, &'static str)>,
 }
 
 /// One pet and its window.
@@ -100,7 +103,20 @@ const MENU_DEX: usize = 3;
 const MENU_HOME: usize = 4;
 const MENU_STARTUP: usize = 5;
 const MENU_MEGA: usize = 6;
+const MENU_UPDATE: usize = 7;
+const MENU_REPORT: usize = 8;
 const MENU_PETS: usize = 100;
+
+/// Its place in the list of downloads, like `WILD`.
+const UPDATE: &str = "!";
+/// Timer of the host window: look for a newer version soon after the start, then once a day.
+const UPDATE_TIMER: usize = 1;
+const FIRST_CHECK: u32 = 60_000;
+const NEXT_CHECK: u32 = 24 * 60 * 60_000;
+/// A newer version of this program, once one is found.
+static NEWER: Mutex<Option<Update>> = Mutex::new(None);
+/// The new version is in place: start it once this one has let go of everything.
+static RESTART: AtomicBool = AtomicBool::new(false);
 
 /// Pet windows have this much spare width in pixels. Sliding the picture inside the window costs
 /// half as much as moving the window. It must stay narrower than any pet, so that most of the
@@ -114,6 +130,8 @@ const WM_FETCHED: u32 = WM_USER + 2;
 const TRAY_UID: u32 = 1;
 
 pub fn run(names: &[String]) {
+    // Asked now, because an update moves this program out of the way.
+    let exe = std::env::current_exe();
     unsafe {
         // A second copy would fight the first over the saved XP.
         if !FindWindowW(w!("tagalong_host"), null()).is_null() {
@@ -176,6 +194,7 @@ pub fn run(names: &[String]) {
             wild: None,
             next_wild: encounter::FIRST_WILD,
             seed: std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos()) | 1,
+            stone: None,
         };
         for name in names {
             let _ = app.add(name);
@@ -189,6 +208,7 @@ pub fn run(names: &[String]) {
 
         add_tray(host);
         watch_taskbar();
+        SetTimer(host, UPDATE_TIMER, FIRST_CHECK, None);
 
         let mut msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -199,6 +219,12 @@ pub fn run(names: &[String]) {
                 DispatchMessageW(&msg);
             }
         }
+    }
+    if RESTART.load(Ordering::Relaxed)
+        && let Ok(exe) = exe
+        && let Err(e) = std::process::Command::new(exe).spawn()
+    {
+        alert(&format!("The update is installed, but could not be started: {e}"));
     }
 }
 
@@ -248,7 +274,7 @@ impl App {
                 let news = self.party[i].finish_evolving();
                 self.save_party();
                 if let Some(news) = news {
-                    balloon(self.host, &news);
+                    self.announce(&news);
                 }
             }
             let w = &mut self.party[i];
@@ -408,7 +434,7 @@ impl App {
         {
             return;
         }
-        balloon(self.host, &format!("{} grew to Lv. {level}!", self.party[i].name));
+        self.announce(&format!("{} grew to Lv. {level}!", self.party[i].name));
         // Have the next form ready a level early, so evolving never has to wait for a download.
         if let Some((into, at)) = state::evolution(&self.party[i].name)
             && level + 1 >= at
@@ -421,6 +447,61 @@ impl App {
     /// Installed, and shiny if it has to be.
     fn has_form(&self, name: &str, shiny: bool) -> bool {
         sprite::names().iter().any(|n| n == name) && (!shiny || state::is_shiny(name))
+    }
+
+    /// Give a pet that is out something from the bag. Returns what to tell the user, if that is not clear already.
+    pub fn use_item(&mut self, name: &str, item: &'static str) -> Option<String> {
+        let Some(i) = self.party.iter().position(|w| w.name == name) else {
+            return Some(format!("Bring {name} out first."));
+        };
+        if self.party[i].evolving.is_some() || self.party[i].fighting {
+            return Some(format!("{name} is busy."));
+        }
+        if item == items::CANDY {
+            if items::take(item) {
+                let brain = &mut self.party[i].brain;
+                let (have, need) = state::progress(brain.xp);
+                let event = brain.gain_xp(need - have);
+                brain.cheer();
+                self.handle_event(i, event);
+            }
+            return None;
+        }
+        let into = state::stones(name).into_iter().find(|s| s.0 == item)?.1;
+        if self.is_out(into) {
+            return Some(format!("{into} is out already. Send it home first."));
+        }
+        if self.has_form(into, self.party[i].shiny) {
+            return self.evolve_by_stone(name, item, into);
+        }
+        if self.stone.is_some() {
+            return Some("One stone at a time.".to_owned());
+        }
+        self.stone = Some((name.to_owned(), item, into));
+        self.download(into, Some(self.party[i].shiny));
+        Some(format!("The {item} starts to glow\u{2026}"))
+    }
+
+    fn evolve_by_stone(&mut self, name: &str, item: &'static str, into: &str) -> Option<String> {
+        let out = self.is_out(into);
+        let ready = self.party.iter_mut().find(|w| w.name == name && w.evolving.is_none() && !w.fighting && !out);
+        // The stone is used up only if this works.
+        if items::count(item) > 0 && ready.is_some_and(|w| w.transform(Form::Evolved(into.to_owned()))) {
+            items::take(item);
+            dex::refresh();
+            return None;
+        }
+        Some(format!("{name} could not evolve just now. You still have the {item}."))
+    }
+
+    /// Get the newer version and put it in place.
+    fn install_update(&mut self) {
+        if let Some(update) = NEWER.lock().unwrap().clone() {
+            self.start_download(UPDATE, move || {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                update::install(&update, &exe).map(|_| String::new())
+            });
+        }
     }
 
     /// Mega Evolve a pet that is out, or change it back.
@@ -470,6 +551,12 @@ impl App {
         }
         // No shiny art for the next form: it evolves into the normal colours.
         let usable = sprite::names().iter().any(|n| n == name);
+        if let Some((pet, item, into)) = self.stone.take_if(|s| s.2 == name) {
+            return match result {
+                Err(_) if !usable => Some(Err(format!("{into} could not be downloaded. You still have the {item}."))),
+                _ => self.evolve_by_stone(&pet, item, into).map(Err),
+            };
+        }
         let ready = self.party.iter().position(|w| {
             w.evolving.is_none() && !w.fighting
                 && state::evolution(&w.name).is_some_and(|(into, at)| into == name && state::level(w.brain.xp) >= at)
@@ -763,6 +850,17 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             WM_FETCHED => {
                 let done = std::mem::take(&mut *DONE.lock().unwrap());
                 for (name, result) in done {
+                    if name == UPDATE {
+                        with_app(|a| a.downloads.retain(|d| d != UPDATE));
+                        match result {
+                            Ok(_) => {
+                                RESTART.store(true, Ordering::Relaxed);
+                                DestroyWindow(hwnd);
+                            }
+                            Err(e) => alert(&format!("The update did not work. {e}\n\nYou can also get it from github.com/Sudhanshu-Bharti/tagalong")),
+                        }
+                        continue;
+                    }
                     if let Some(Some(answer)) = with_app(|a| a.fetched(&name, result)) {
                         let (Ok(text) | Err(text)) = answer;
                         if !dex::tell(&text) {
@@ -770,6 +868,16 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                         }
                     }
                 }
+            }
+            WM_TIMER if wp == UPDATE_TIMER => {
+                SetTimer(hwnd, UPDATE_TIMER, NEXT_CHECK, None);
+                std::thread::spawn(|| {
+                    // The version before an update could not be deleted while it was closing.
+                    std::env::current_exe().iter().for_each(|exe| update::clean_up(exe));
+                    if let Ok(Some(update)) = update::check() {
+                        *NEWER.lock().unwrap() = Some(update);
+                    }
+                });
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => { with_app(|a| a.rescale()); }
             // Shutting down or signing out never sends WM_DESTROY.
@@ -801,7 +909,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.hover = Some((hwnd, Instant::now()));
                     a.tick_wild();
                 }); }
-                WM_RBUTTONUP | WM_CLOSE => {}
+                WM_RBUTTONUP => encounter::wild_menu(GetWindow(hwnd, GW_OWNER)),
+                WM_CLOSE => {}
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),
             }
             return 0;
@@ -887,14 +996,20 @@ pub fn pokeball_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
 /// `clicked` is the pet that was right-clicked, or null for the tray icon.
 unsafe fn tray_menu(host: HWND, clicked: HWND) {
     let names = sprite::names();
-    let (out, clicked) = with_app(|a| {
+    let (out, clicked, updating) = with_app(|a| {
         a.hide_card();
         a.save_xp();
         let clicked = a.party.iter().find(|w| w.hwnd == clicked).map(|w| (w.name.clone(), w.mega_until.is_some()));
-        (a.names_out(), clicked)
+        (a.names_out(), clicked, a.downloads.iter().any(|d| d == UPDATE))
     }).unwrap_or_default();
     unsafe {
         let root = CreatePopupMenu();
+        let newer = NEWER.lock().unwrap().clone();
+        if let Some(update) = &newer {
+            let label = if updating { "Updating\u{2026}".to_owned() } else { format!("Update to {}", update.tag) };
+            AppendMenuW(root, MF_STRING | if updating { MF_GRAYED } else { 0 }, MENU_UPDATE, wide(&label).as_ptr());
+            AppendMenuW(root, MF_SEPARATOR, 0, null());
+        }
         let add_pet = |i: usize| {
             let name = &names[i];
             let mut flags = MF_STRING;
@@ -935,6 +1050,7 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
         AppendMenuW(root, MF_STRING, MENU_DEX, w!("Pok\u{00E9}dex\u{2026}"));
         AppendMenuW(root, MF_STRING, MENU_FOLDER, w!("Open pets folder"));
         AppendMenuW(root, MF_STRING | if startup { MF_CHECKED } else { 0 }, MENU_STARTUP, w!("Start with Windows"));
+        AppendMenuW(root, MF_STRING, MENU_REPORT, w!("Report a problem\u{2026}"));
         AppendMenuW(root, MF_SEPARATOR, 0, null());
         AppendMenuW(root, MF_STRING, MENU_QUIT, w!("Quit"));
 
@@ -956,6 +1072,8 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
                     alert("Windows did not allow changing this setting.");
                 }
             }
+            MENU_UPDATE => { with_app(|a| a.install_update()); }
+            MENU_REPORT => { ShellExecuteW(host, w!("open"), wide(&update::report_url()).as_ptr(), null(), null(), SW_SHOWNORMAL); }
             MENU_QUIT => { DestroyWindow(host); }
             MENU_HOME => toggle(&clicked.unwrap_or_default().0),
             MENU_MEGA => { with_app(|a| a.mega_evolve(&clicked.unwrap_or_default().0)); }
@@ -1003,7 +1121,7 @@ unsafe fn start_with_windows(key: PCWSTR, on: bool) -> bool {
 const CARD_DELAY: u128 = 300;
 
 fn card_size(name: &str, dpi: i32) -> (i32, i32) {
-    (250 * dpi / 96, if state::evolution(name).is_some() || state::mega(name).is_some() { 94 } else { 72 } * dpi / 96)
+    (250 * dpi / 96, if state::evolution(name).is_some() || state::mega(name).is_some() || !state::stones(name).is_empty() { 94 } else { 72 } * dpi / 96)
 }
 
 unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1059,6 +1177,8 @@ unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, title: &str, shiny: bool, xp:
             format!("Can become {} at Lv. {}", mega.title, state::MEGA_LEVEL)
         };
         write(&note, right, 68, 12, FW_NORMAL, TEXT, DT_LEFT);
+    } else if !state::stones(name).is_empty() {
+        write("Evolves with a stone from your bag", right, 68, 12, FW_NORMAL, TEXT, DT_LEFT);
     }
 }
 
@@ -1140,7 +1260,7 @@ fn balloon(hwnd: HWND, text: &str) {
         nid.hWnd = hwnd;
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = 0x00000001; // NIIF_INFO
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
         for (i, c) in text.encode_utf16().take(255).enumerate() {
             nid.szInfo[i] = c;
         }

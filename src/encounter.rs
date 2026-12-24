@@ -1,7 +1,7 @@
 //! Wild Pokémon on the taskbar: they stroll in as a shadow, can be battled, and then caught.
 
 use super::*;
-use crate::{brain::random, fetch, wild::{self, Fighter, Hit}};
+use crate::{brain::random, fetch, items, wild::{self, Fighter, Hit}};
 use windows_sys::Win32::{System::SystemInformation::*, UI::Input::KeyboardAndMouse::*};
 
 pub(super) struct Wild {
@@ -11,6 +11,16 @@ pub(super) struct Wild {
     /// Time spent in this stage.
     ms: u32,
     balls: u32,
+    /// The ball in the air: a better one than usual, if any.
+    ball: Option<&'static str>,
+    /// It ate a berry, so it is easier to catch.
+    calm: bool,
+    /// The pet has already used a berry to get back up.
+    revived: bool,
+    /// What it left on the ground when it was beaten.
+    found: Option<&'static str>,
+    /// Something in the bag helps to catch it.
+    help: bool,
     /// What its card says.
     card: [String; 3],
 }
@@ -41,6 +51,8 @@ const FAINT_MS: u32 = 3000;
 /// Nobody is there to see one after this long without touching the computer.
 const AWAY_MS: u32 = 120_000;
 const BALLS: u32 = 3;
+/// Holds the day on which a legendary one was last beaten.
+const LEGEND_FILE: &str = "legend";
 
 // Emotes of a pet dressed for battle.
 const ATTACK: usize = 0;
@@ -60,7 +72,7 @@ impl App {
         self.next_wild = random(&mut self.seed, NEXT_WILD.0, NEXT_WILD.1);
         let night = !(6..20).contains(&unsafe { hour() });
         let (tracked, level) = (sprite::tracked(), self.strongest());
-        if let Some(name) = wild::pick(level, night, tracked.as_deref(), &sprite::names(), &mut self.seed) {
+        if let Some(name) = wild::pick(level, night, tracked.as_deref(), event(), &sprite::names(), &mut self.seed) {
             self.start_download(WILD, move || fetch::fetch_wild(&name));
         }
     }
@@ -90,7 +102,10 @@ impl App {
             }
             SetTimer(me.hwnd, 1, 16, None);
         }
-        self.wild = Some(Wild { me, level, stage: Stage::Roaming, ms: 0, balls: BALLS, card: Default::default() });
+        self.wild = Some(Wild {
+            me, level, stage: Stage::Roaming, ms: 0, balls: BALLS, ball: None,
+            calm: false, revived: false, found: None, help: false, card: Default::default(),
+        });
     }
 
     pub(super) fn is_wild(&self, hwnd: HWND) -> bool {
@@ -140,16 +155,37 @@ impl App {
                     unsafe { SetTimer(pet, 1, 16, None) };
                 }
             }
-            Stage::Tired => {
-                let (wobbles, caught) = wild::throw_ball(&w.me.name, &mut self.seed);
-                w.balls -= 1;
-                let (bw, bh) = ball_box(w.me.still(), w.me.brain.scale as usize);
-                unsafe { w.me.make_canvas(bw, bh) };
-                w.enter(Stage::Ball { wobbles, caught });
-            }
+            Stage::Tired => self.throw(&mut w, None),
             _ => {}
         }
         unsafe { SetTimer(w.me.hwnd, 1, 16, None) };
+        self.wild = Some(w);
+    }
+
+    /// Throw a ball, or a better one from the bag.
+    fn throw(&mut self, w: &mut Wild, ball: Option<&'static str>) {
+        let (wobbles, caught) = wild::throw_ball(wild::chance(&w.me.name, ball, w.calm), &mut self.seed);
+        w.balls -= 1;
+        w.ball = ball;
+        let (bw, bh) = ball_box(w.me.still(), w.me.brain.scale as usize);
+        unsafe { w.me.make_canvas(bw, bh) };
+        w.enter(Stage::Ball { wobbles, caught });
+    }
+
+    /// Use something from the bag on a beaten wild one.
+    fn use_on_wild(&mut self, item: &'static str) {
+        let Some(mut w) = self.wild.take() else { return };
+        // It may have left while the menu was open.
+        if matches!(w.stage, Stage::Tired) && !(item == items::RAZZ && w.calm) && items::take(item) {
+            if item == items::RAZZ {
+                w.calm = true;
+                w.enter(Stage::Tired);
+            } else {
+                self.throw(&mut w, Some(item));
+            }
+            unsafe { SetTimer(w.me.hwnd, 1, 16, None) };
+            dex::refresh();
+        }
         self.wild = Some(w);
     }
 
@@ -175,7 +211,7 @@ impl App {
                 return self.drop_wild(w);
             }
             if let Stage::Ball { wobbles, caught } = w.stage {
-                let f = ball_frame(w.me.still(), w.me.brain.scale as usize, w.ms, wobbles, caught);
+                let f = ball_frame(w.me.still(), w.me.brain.scale as usize, w.ms, wobbles, caught, ball_color(w.ball));
                 let (x, y) = (w.me.centre() as i32 - f.w as i32 / 2, w.me.brain.y as i32 - f.h as i32);
                 w.me.show(&f.px, f.w, f.h, x, y, true);
             } else {
@@ -207,7 +243,7 @@ impl App {
                 match self.party.iter_mut().find(|p| p.hwnd == pet) {
                     Some(p) if p.brain.goal.is_none() => {
                         let mine = Fighter::new(&p.name, state::level(p.brain.xp));
-                        let hits = wild::battle(&mine, &Fighter::new(&w.me.name, w.level), &mut self.seed);
+                        let hits = wild::battle(&mine, &Fighter::new(&w.me.name, w.level), [1.0; 2], &mut self.seed);
                         (p.hp, w.me.hp) = (Some(1.0), Some(1.0));
                         w.enter(Stage::Battle { pet, hits, half: 0 });
                     }
@@ -238,6 +274,15 @@ impl App {
                 } else if ms >= hits.len() as u32 * turn + 400 {
                     if hits.last().is_some_and(|h| h.by_pet) {
                         self.won(w, pet);
+                    } else if !w.revived && items::take(items::ORAN) {
+                        let left = [0.5, hits.iter().rev().find(|h| h.by_pet).map_or(1.0, |h| h.left)];
+                        let mine = Fighter::new(&p.name, state::level(p.brain.xp));
+                        *hits = wild::battle(&mine, &Fighter::new(&w.me.name, w.level), left, &mut self.seed);
+                        (*half, w.ms, w.revived) = (0, 0, true);
+                        (p.hp, p.shown) = (Some(left[0]), None);
+                        let news = format!("{} ate an Oran Berry and got back up!", p.name);
+                        unsafe { SetTimer(pet, 1, 16, None) };
+                        self.announce(&news);
                     } else {
                         (p.hp, w.me.hp, w.me.shown) = (None, None, None);
                         p.play(FAINT, FAINT_MS + 1000);
@@ -273,7 +318,13 @@ impl App {
     fn won(&mut self, w: &mut Wild, pet: HWND) {
         w.me.hp = None;
         w.me.shown = None;
+        w.found = items::find(&sprite::names(), &mut self.seed);
+        w.found.into_iter().for_each(items::add);
         w.enter(Stage::Tired);
+        if wild::is_legend(&w.me.name) {
+            sprite::write(LEGEND_FILE, &today().to_string());
+        }
+        dex::refresh();
         if let Some(i) = self.release(pet) {
             let brain = &mut self.party[i].brain;
             brain.cheer();
@@ -306,7 +357,8 @@ impl App {
         self.announce(&format!("Gotcha! {star}{name} was caught. {place}"));
     }
 
-    fn announce(&self, text: &str) {
+    /// In the Pokédex if it is open, else next to the clock.
+    pub(super) fn announce(&self, text: &str) {
         if !dex::tell(text) {
             balloon(self.host, text);
         }
@@ -330,12 +382,21 @@ impl App {
                 }
                 let Some(i) = self.nearest(&w.me) else { return };
                 let place = species.types.replace('/', " and ");
-                ["A wild Pok\u{e9}mon!".to_owned(), format!("Type: {place}"), format!("Click to battle it with {}", self.party[i].name)]
+                let kind = if wild::is_legend(&w.me.name) { "legendary" } else { "wild" };
+                [format!("A {kind} Pok\u{e9}mon!"), format!("Type: {place}"), format!("Click to battle it with {}", self.party[i].name)]
             }
             Stage::Tired => [
                 format!("{}{} Lv. {}", if w.me.shiny { "\u{2605} " } else { "" }, w.me.name, w.level),
-                format!("Type: {}", species.types.replace('/', " and ")),
-                format!("Click it to throw a Pok\u{e9}ball ({} left)", w.balls),
+                match w.found {
+                    _ if w.calm => "The berry calmed it: easier to catch".to_owned(),
+                    Some(item) => format!("It dropped something: {item}!"),
+                    None => format!("Type: {}", species.types.replace('/', " and ")),
+                },
+                if w.help {
+                    format!("Click: Pok\u{e9}ball ({} left). Right-click: bag", w.balls)
+                } else {
+                    format!("Click it to throw a Pok\u{e9}ball ({} left)", w.balls)
+                },
             ],
             _ => return self.hide_card(),
         };
@@ -355,6 +416,7 @@ impl App {
 impl Wild {
     fn enter(&mut self, stage: Stage) {
         (self.stage, self.ms) = (stage, 0);
+        self.help = items::all().iter().any(|i| [items::GREAT, items::ULTRA].contains(&i.0) || i.0 == items::RAZZ && !self.calm);
     }
 
     pub(super) unsafe fn draw_card(&self, dc: HDC, dpi: i32) {
@@ -414,6 +476,36 @@ impl Walker {
     }
 }
 
+/// Everything that helps to catch a beaten one, to choose from.
+pub(super) unsafe fn wild_menu(host: HWND) {
+    let tired = |a: &mut App| a.wild.as_ref().filter(|w| matches!(w.stage, Stage::Tired)).map(|w| w.calm);
+    let Some(Some(calm)) = with_app(tired) else { return };
+    let help: Vec<_> = items::all().into_iter()
+        .filter_map(|(item, n)| Some((item, n, match item {
+            items::GREAT => "holds 1.5 times as often",
+            items::ULTRA => "holds twice as often",
+            items::RAZZ if !calm => "every ball holds more often",
+            _ => return None,
+        })))
+        .collect();
+    if help.is_empty() {
+        return;
+    }
+    unsafe {
+        let menu = CreatePopupMenu();
+        for (i, (item, n, what)) in help.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, i + 1, wide(&format!("{item} \u{d7}{n}: {what}")).as_ptr());
+        }
+        let at = mouse();
+        SetForegroundWindow(host);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN, at.x, at.y, 0, host, null()) as usize;
+        DestroyMenu(menu);
+        if picked > 0 {
+            with_app(|a| a.use_on_wild(help[picked - 1].0));
+        }
+    }
+}
+
 unsafe fn idle_ms() -> u32 {
     let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     unsafe {
@@ -422,11 +514,26 @@ unsafe fn idle_ms() -> u32 {
 }
 
 unsafe fn hour() -> u16 {
+    now().wHour
+}
+
+fn now() -> SYSTEMTIME {
     unsafe {
         let mut now = zeroed();
         GetLocalTime(&mut now);
-        now.wHour
+        now
     }
+}
+
+fn today() -> u32 {
+    let now = now();
+    wild::day(now.wYear.into(), now.wMonth.into(), now.wDay.into())
+}
+
+/// What is special about today. The legendary visit is over once one was beaten.
+pub fn event() -> Option<wild::Event> {
+    let beaten = || sprite::read(LEGEND_FILE).trim() == today().to_string();
+    wild::event(today()).filter(|e| *e != wild::Event::Legend || !beaten())
 }
 
 // ── The Pokéball ────────────────────────────────────────────────────
@@ -441,13 +548,22 @@ fn ball_ms(wobbles: u32) -> u32 {
     FLY_MS + SUCK_MS + DROP_MS + WOBBLE_MS * wobbles + END_MS
 }
 
+/// Of its upper half.
+fn ball_color(ball: Option<&str>) -> u32 {
+    match ball {
+        Some(items::GREAT) => 0xff38_78e0,
+        Some(items::ULTRA) => 0xfff0_c020,
+        _ => 0xffe0_3838,
+    }
+}
+
 /// Room for the ball and the sparks around it, even over a tiny Pokémon.
 fn ball_box(still: &Frame, scale: usize) -> (usize, usize) {
     (still.w.max(26 * scale), still.h.max(20 * scale))
 }
 
 /// The ball drops on it, pulls it in, falls to the floor and wobbles. Then it sparkles or bursts open.
-fn ball_frame(still: &Frame, scale: usize, ms: u32, wobbles: u32, caught: bool) -> Frame {
+fn ball_frame(still: &Frame, scale: usize, ms: u32, wobbles: u32, caught: bool, top: u32) -> Frame {
     let (w, h) = ball_box(still, scale);
     let mut out = Frame::new(w, h);
     let s = scale as f32;
@@ -459,19 +575,19 @@ fn ball_frame(still: &Frame, scale: usize, ms: u32, wobbles: u32, caught: bool) 
     let end = landed + WOBBLE_MS * wobbles;
     if ms < FLY_MS {
         paste(&mut out, still, 1.0, middle, false);
-        ball(&mut out, middle * part(0, FLY_MS), s, 0.0, false);
+        ball(&mut out, middle * part(0, FLY_MS), s, 0.0, false, top);
     } else if ms < FLY_MS + SUCK_MS {
         paste(&mut out, still, 1.0 - part(FLY_MS, SUCK_MS), middle, true);
-        ball(&mut out, middle, s, 0.0, false);
+        ball(&mut out, middle, s, 0.0, false, top);
     } else if ms < landed {
         let t = part(FLY_MS + SUCK_MS, DROP_MS);
-        ball(&mut out, middle + (floor - middle) * t * t, s, 0.0, false);
+        ball(&mut out, middle + (floor - middle) * t * t, s, 0.0, false, top);
     } else if ms < end {
         // Rock once, then hold still for suspense.
         let t = (((ms - landed) % WOBBLE_MS) as f32 / 500.0).min(1.0);
-        ball(&mut out, floor, s, (t * std::f32::consts::TAU).sin() * 0.5, false);
+        ball(&mut out, floor, s, (t * std::f32::consts::TAU).sin() * 0.5, false, top);
     } else if caught {
-        ball(&mut out, floor, s, 0.0, true);
+        ball(&mut out, floor, s, 0.0, true, top);
         let t = part(end, END_MS);
         for (x, y) in [(-9.0, -4.0), (0.0, -9.0), (9.0, -4.0)] {
             star(&mut out, w as f32 / 2.0 + x * s * (0.7 + 0.3 * t), floor + y * s * (0.7 + 0.3 * t), s, 1.0 - t);
@@ -499,7 +615,7 @@ fn paste(out: &mut Frame, f: &Frame, size: f32, middle: f32, white: bool) {
 }
 
 /// An 11 art pixel wide Pokéball, turned by `angle`.
-fn ball(out: &mut Frame, middle: f32, s: f32, angle: f32, dim: bool) {
+fn ball(out: &mut Frame, middle: f32, s: f32, angle: f32, dim: bool, top: u32) {
     let (sin, cos) = angle.sin_cos();
     // It rolls a little as it turns.
     let mx = out.w as f32 / 2.0 + angle * 3.0 * s;
@@ -515,7 +631,7 @@ fn ball(out: &mut Frame, middle: f32, s: f32, angle: f32, dim: bool) {
         let color = match () {
             _ if far < 1.5 => 0xffff_ffff,
             _ if far < 2.5 || far > 4.6 || v.abs() < 0.8 => 0xff20_2028,
-            _ if v < 0.0 => 0xffe0_3838,
+            _ if v < 0.0 => top,
             _ => 0xfff0_f0f0,
         };
         *px = if dim { 0xff00_0000 | (color >> 1 & 0x7f_7f7f) + (color >> 2 & 0x3f_3f3f) } else { color };
@@ -541,7 +657,7 @@ mod tests {
     fn the_ball_swallows_it_and_gives_it_back_only_when_it_fails() {
         let mut still = Frame::new(80, 70);
         still.px[80 * 20..].fill(0xff10_2030);
-        let at = |ms, caught| ball_frame(&still, 2, ms, 3, caught);
+        let at = |ms, caught| ball_frame(&still, 2, ms, 3, caught, ball_color(None));
         let shows_it = |f: Frame| f.px.contains(&0xff10_2030);
         let red = |f: &Frame| f.px.contains(&0xffe0_3838);
         assert!(shows_it(at(0, true)));
@@ -552,7 +668,7 @@ mod tests {
         assert!(!shows_it(at(ball_ms(3) - 1, true)));
         assert_eq!(at(ball_ms(3) - 1, false).px, still.px);
         // Even a tiny one leaves room for the ball.
-        let tiny = ball_frame(&Frame::new(4, 4), 2, shut, 1, true);
+        let tiny = ball_frame(&Frame::new(4, 4), 2, shut, 1, true, ball_color(None));
         assert!(red(&tiny) && (tiny.w, tiny.h) == (52, 40));
     }
 }

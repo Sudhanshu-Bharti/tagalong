@@ -33,21 +33,35 @@ pub fn evolution(name: &str) -> Option<(&'static str, u16)> {
     EVOLUTIONS.iter().find(|(from, ..)| *from == name).map(|(_, to, at)| (*to, *at))
 }
 
-/// The whole line it belongs to, first form first, each with the level it takes.
-pub fn evolution_line(name: &str) -> Vec<(&str, u16)> {
-    let mut line = vec![(name, evolves_at(name))];
-    while let Some((from, ..)) = EVOLUTIONS.iter().find(|(_, to, _)| *to == line[0].0) {
-        line.insert(0, (from, evolves_at(from)));
+/// The whole line it belongs to, first form first, each with what it takes.
+pub fn evolution_line(name: &str) -> Vec<(&str, String)> {
+    let how = |to: &str| match EVOLUTIONS.iter().find(|e| e.1 == to) {
+        Some(e) => (e.0, format!("Lv. {}", e.2)),
+        None => STONES.iter().find(|s| s.2 == to).map_or(("", String::new()), |s| (s.0, s.1.to_owned())),
+    };
+    let mut line = vec![(name, how(name).1)];
+    loop {
+        let (from, _) = how(line[0].0);
+        if from.is_empty() {
+            break;
+        }
+        line.insert(0, (from, how(from).1));
     }
-    while let Some(next) = evolution(line[line.len() - 1].0) {
-        line.push(next);
+    while let Some((to, _)) = evolution(line[line.len() - 1].0) {
+        line.push((to, how(to).1));
     }
     line
 }
 
-/// The level at which something evolves into this one, or 0.
+/// The stones that make it evolve, and into what.
+pub fn stones(name: &str) -> Vec<(&'static str, &'static str)> {
+    STONES.iter().filter(|s| s.0 == name).map(|s| (s.1, s.2)).collect()
+}
+
+/// The level at which something evolves into this one, or 0. Wild ones that need a stone count as Lv. 25.
 pub fn evolves_at(name: &str) -> u16 {
-    EVOLUTIONS.iter().find(|(_, to, _)| *to == name).map_or(0, |e| e.2)
+    let by_stone = STONES.iter().any(|s| s.2 == name);
+    EVOLUTIONS.iter().find(|(_, to, _)| *to == name).map_or(if by_stone { 25 } else { 0 }, |e| e.2)
 }
 
 /// XP at the start of a level.
@@ -137,7 +151,7 @@ const MEGAS: &[(&str, u32, bool, &str)] = &[
 ];
 
 // (from, to, level), from PokeAPI. Evolutions without a level in the games get a made-up one.
-// shortcut: one path each, so Eevee always becomes Vaporeon; add a choice when someone wants the others.
+// One path each; other paths need a stone.
 const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Bulbasaur", "Ivysaur", 16),
     ("Ivysaur", "Venusaur", 32),
@@ -216,7 +230,6 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Electabuzz", "Electivire", 40),
     ("Magmar", "Magmortar", 40),
     ("Magikarp", "Gyarados", 20),
-    ("Eevee", "Vaporeon", 25),
     ("Porygon", "Porygon2", 25),
     ("Omanyte", "Omastar", 40),
     ("Kabuto", "Kabutops", 40),
@@ -592,17 +605,83 @@ const EVOLUTIONS: &[(&str, &str, u16)] = &[
     ("Poltchageist", "Sinistcha", 25),
 ];
 
+// (from, stone, to), from PokeAPI, without those of regional forms. They work at any level.
+pub const STONES: &[(&str, &str, &str)] = &[
+    ("Pikachu", "Thunder Stone", "Raichu"),
+    ("Nidorina", "Moon Stone", "Nidoqueen"),
+    ("Nidorino", "Moon Stone", "Nidoking"),
+    ("Clefairy", "Moon Stone", "Clefable"),
+    ("Vulpix", "Fire Stone", "Ninetales"),
+    ("Jigglypuff", "Moon Stone", "Wigglytuff"),
+    ("Gloom", "Leaf Stone", "Vileplume"),
+    ("Gloom", "Sun Stone", "Bellossom"),
+    ("Growlithe", "Fire Stone", "Arcanine"),
+    ("Poliwhirl", "Water Stone", "Poliwrath"),
+    ("Weepinbell", "Leaf Stone", "Victreebel"),
+    ("Magneton", "Thunder Stone", "Magnezone"),
+    ("Shellder", "Water Stone", "Cloyster"),
+    ("Exeggcute", "Leaf Stone", "Exeggutor"),
+    ("Staryu", "Water Stone", "Starmie"),
+    ("Eevee", "Water Stone", "Vaporeon"),
+    ("Eevee", "Thunder Stone", "Jolteon"),
+    ("Eevee", "Fire Stone", "Flareon"),
+    ("Eevee", "Leaf Stone", "Leafeon"),
+    ("Eevee", "Ice Stone", "Glaceon"),
+    ("Eevee", "Sun Stone", "Espeon"),
+    ("Eevee", "Moon Stone", "Umbreon"),
+    ("Eevee", "Shiny Stone", "Sylveon"),
+    ("Togetic", "Shiny Stone", "Togekiss"),
+    ("Sunkern", "Sun Stone", "Sunflora"),
+    ("Murkrow", "Dusk Stone", "Honchkrow"),
+    ("Misdreavus", "Dusk Stone", "Mismagius"),
+    ("Lombre", "Water Stone", "Ludicolo"),
+    ("Nuzleaf", "Leaf Stone", "Shiftry"),
+    ("Kirlia", "Dawn Stone", "Gallade"),
+    ("Nosepass", "Thunder Stone", "Probopass"),
+    ("Skitty", "Moon Stone", "Delcatty"),
+    ("Roselia", "Shiny Stone", "Roserade"),
+    ("Snorunt", "Dawn Stone", "Froslass"),
+    ("Pansage", "Leaf Stone", "Simisage"),
+    ("Pansear", "Fire Stone", "Simisear"),
+    ("Panpour", "Water Stone", "Simipour"),
+    ("Munna", "Moon Stone", "Musharna"),
+    ("Cottonee", "Sun Stone", "Whimsicott"),
+    ("Petilil", "Sun Stone", "Lilligant"),
+    ("Minccino", "Shiny Stone", "Cinccino"),
+    ("Eelektrik", "Thunder Stone", "Eelektross"),
+    ("Lampent", "Dusk Stone", "Chandelure"),
+    ("Floette", "Shiny Stone", "Florges"),
+    ("Doublade", "Dusk Stone", "Aegislash-shield"),
+    ("Helioptile", "Sun Stone", "Heliolisk"),
+    ("Charjabug", "Thunder Stone", "Vikavolt"),
+    ("Crabrawler", "Ice Stone", "Crabominable"),
+    ("Tadbulb", "Thunder Stone", "Bellibolt"),
+    ("Capsakid", "Fire Stone", "Scovillain"),
+    ("Cetoddle", "Ice Stone", "Cetitan"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn evolution_lines_are_whole_and_fit_the_pokedex() {
-        let line = [("Charmander", 0), ("Charmeleon", 16), ("Charizard", 36)];
-        assert_eq!(evolution_line("Charmander"), line);
-        assert_eq!(evolution_line("Charizard"), line);
-        assert_eq!(evolution_line("Mew"), [("Mew", 0)]);
-        assert!(EVOLUTIONS.iter().all(|e| evolution_line(e.0).len() <= 3));
+        let show = |name| evolution_line(name).iter().map(|(n, how)| format!("{n} {how}")).collect::<Vec<_>>().join(", ");
+        let line = "Charmander , Charmeleon Lv. 16, Charizard Lv. 36";
+        assert_eq!((show("Charmander").as_str(), show("Charizard").as_str(), show("Mew").as_str()), (line, line, "Mew "));
+        assert_eq!(show("Jolteon"), "Eevee , Jolteon Thunder Stone");
+        assert_eq!(show("Bellossom"), "Oddish , Gloom Lv. 21, Bellossom Sun Stone");
+        assert!(EVOLUTIONS.iter().map(|e| e.1).chain(STONES.iter().map(|s| s.2)).all(|n| evolution_line(n).len() <= 3));
+    }
+
+    #[test]
+    fn stones_give_eevee_eight_choices() {
+        assert_eq!((stones("Eevee").len(), stones("Mew").len(), evolution("Eevee")), (8, 0, None));
+        for (from, _, to) in STONES {
+            for name in [from, to] {
+                assert_eq!(crate::pokedex::lookup(name).map(|p| p.1).as_deref(), Some(*name));
+            }
+        }
     }
 
     #[test]

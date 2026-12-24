@@ -1,6 +1,6 @@
 //! Rules for wild Pokémon: who turns up, how a battle goes, and whether a ball holds. No OS calls.
 
-use crate::{brain::random, pokedex, state};
+use crate::{brain::random, items, pokedex, state};
 
 /// One line per Pokédex number: types, HP, attack, defence, special attack, special defence, speed,
 /// catch rate. From PokeAPI.
@@ -117,8 +117,8 @@ pub struct Hit {
 }
 
 /// The whole battle. The last hit leaves the loser at 0.
-pub fn battle(pet: &Fighter, wild: &Fighter, seed: &mut u32) -> Vec<Hit> {
-    let mut left = [1.0, 1.0];
+/// `left` is the health of both at the start: the pet's, then the wild one's.
+pub fn battle(pet: &Fighter, wild: &Fighter, mut left: [f32; 2], seed: &mut u32) -> Vec<Hit> {
     let mut hits: Vec<Hit> = Vec::new();
     let mut by_pet = pet.stat(5) >= wild.stat(5);
     while hits.last().is_none_or(|h| h.left > 0.0) {
@@ -137,18 +137,66 @@ pub fn reward(name: &str, level: u16) -> u32 {
     level as u32 * 30 * total / 450 + 5
 }
 
+/// How often this ball holds, from 0 to 1. `calm` is after a Razz Berry.
+pub fn chance(name: &str, ball: Option<&str>, calm: bool) -> f32 {
+    let help = match ball { Some(items::GREAT) => 1.5, Some(items::ULTRA) => 2.0, _ => 1.0 };
+    (species(name).map_or(1.0, |s| s.catch_chance()) * help * if calm { 1.5 } else { 1.0 }).min(1.0)
+}
+
 /// How many times the ball wobbles, and whether it stays shut.
-pub fn throw_ball(name: &str, seed: &mut u32) -> (u32, bool) {
-    let chance = species(name).map_or(1.0, |s| s.catch_chance());
+pub fn throw_ball(chance: f32, seed: &mut u32) -> (u32, bool) {
     let caught = (random(seed, 0, 1000) as f32) < chance * 1000.0;
     (if caught { 3 } else { random(seed, 1, 4) }, caught)
 }
 
-/// One in this many arrivals is the tracked Pokémon.
+/// Something special about a day. The same for everyone, so it needs no server.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Event {
+    /// A legendary Pokémon is around until it is beaten.
+    Legend,
+    /// A weekend with more of one type.
+    Type(&'static str),
+}
+
+/// `day` counts from 1 January 1970, a Thursday.
+pub fn event(day: u32) -> Option<Event> {
+    let (week, weekday) = ((day + 3) / 7, (day + 3) % 7);
+    let mut seed = (week + 1).wrapping_mul(0x9e37_79b1) | 1;
+    if weekday >= 5 {
+        // Those that sleep during the day would make for half a weekend.
+        let kinds: Vec<_> = types().filter(|t| !["Ghost", "Dark"].contains(t)).collect();
+        return Some(Event::Type(kinds[random(&mut seed, 0, kinds.len() as u32) as usize]));
+    }
+    (weekday == random(&mut seed, 0, 5)).then_some(Event::Legend)
+}
+
+/// Days since 1 January 1970.
+pub fn day(year: u32, month: u32, day: u32) -> u32 {
+    // Years that begin in March have their leap day last.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468
+}
+
+impl Event {
+    pub fn news(self) -> String {
+        match self {
+            Event::Legend => "A legendary Pok\u{e9}mon is around today.".to_owned(),
+            Event::Type(kind) => format!("This weekend, more {kind} types turn up."),
+        }
+    }
+}
+
+/// Legendary, mythical, or just as rare and strong.
+pub fn is_legend(name: &str) -> bool {
+    species(name).is_some_and(|s| s.catch_rate <= 45 && s.stats.iter().sum::<u32>() >= 570)
+        && state::evolution(name).is_none() && state::evolves_at(name) == 0
+}
+
+/// One in this many arrivals is the tracked Pokémon, and one of the others fits the day's event.
 const TRACK_ODDS: u32 = 2;
 
 /// Who turns up next. `level` is that of the strongest pet, and `owned` ones stay away.
-pub fn pick(level: u16, night: bool, tracked: Option<&str>, owned: &[String], seed: &mut u32) -> Option<String> {
+pub fn pick(level: u16, night: bool, tracked: Option<&str>, event: Option<Event>, owned: &[String], seed: &mut u32) -> Option<String> {
     let awake = |s: &Species| night || !s.only_at_night();
     if let Some(name) = tracked
         && random(seed, 0, TRACK_ODDS) == 0
@@ -160,13 +208,20 @@ pub fn pick(level: u16, night: bool, tracked: Option<&str>, owned: &[String], se
     // Legendaries are rare, but not hopeless.
     let weight = |s: &Species| s.catch_rate.max(10);
     let total = all.iter().map(weight).sum();
+    let event = event.filter(|_| random(seed, 0, TRACK_ODDS) == 0);
+    let fits = |name: &str, s: &Species| match event {
+        Some(Event::Legend) => is_legend(name),
+        Some(Event::Type(kind)) => s.types.split('/').any(|t| t == kind),
+        None => true,
+    };
     // With nearly everything caught, it may take a while until the next one turns up.
-    (0..500).find_map(|_| {
+    (0..500).find_map(|n| {
         let mut at = random(seed, 0, total);
         let i = all.iter().position(|s| { let here = at < weight(s); at = at.saturating_sub(weight(s)); here })?;
         let (_, name) = pokedex::lookup(&(i + 1).to_string())?;
         // Nobody far too strong to beat.
-        (awake(&all[i]) && !owned.contains(&name) && state::evolves_at(&name) <= level + 5).then_some(name)
+        // Everyone who fits the event may be caught already. Then anyone will do.
+        (awake(&all[i]) && (n >= 400 || fits(&name, &all[i])) && !owned.contains(&name) && state::evolves_at(&name) <= level + 5).then_some(name)
     })
 }
 
@@ -204,7 +259,7 @@ mod tests {
     fn wins(pet: (&str, u16), wild: (&str, u16)) -> usize {
         let mut seed = 7;
         (0..1000).filter(|_| {
-            let hits = battle(&Fighter::new(pet.0, pet.1), &Fighter::new(wild.0, wild.1), &mut seed);
+            let hits = battle(&Fighter::new(pet.0, pet.1), &Fighter::new(wild.0, wild.1), [1.0; 2], &mut seed);
             assert!((2..80).contains(&hits.len()), "{} hits", hits.len());
             hits.last().unwrap().by_pet
         }).count()
@@ -224,7 +279,7 @@ mod tests {
     fn rare_pokemon_are_harder_to_catch() {
         let mut seed = 7;
         let mut caught = |name| (0..1000).filter(|_| {
-            let (wobbles, caught) = throw_ball(name, &mut seed);
+            let (wobbles, caught) = throw_ball(chance(name, None, false), &mut seed);
             assert!((1..=3).contains(&wobbles) && (!caught || wobbles == 3));
             caught
         }).count();
@@ -238,7 +293,7 @@ mod tests {
         let mut seed = 7;
         let owned = ["Pidgey".to_owned()];
         let mut seen = |level, night, tracked| -> Vec<String> {
-            (0..300).map(|_| pick(level, night, tracked, &owned, &mut seed).unwrap()).collect()
+            (0..300).map(|_| pick(level, night, tracked, None, &owned, &mut seed).unwrap()).collect()
         };
         let day = seen(5, false, Some("Pikachu"));
         assert!((110..190).contains(&day.iter().filter(|n| *n == "Pikachu").count()));
@@ -246,6 +301,45 @@ mod tests {
         assert!(seen(5, true, None).iter().any(|n| species(n).unwrap().only_at_night()));
         assert!(!seen(5, false, Some("Gastly")).iter().any(|n| n == "Gastly"));
         assert!(seen(50, false, None).iter().any(|n| state::evolves_at(n) > 30));
+    }
+
+    #[test]
+    fn a_berry_gives_a_second_chance_and_good_balls_hold_better() {
+        let mut seed = 7;
+        let hits = battle(&Fighter::new("Charmander", 10), &Fighter::new("Squirtle", 10), [1.0, 0.01], &mut seed);
+        assert!(hits.last().unwrap().by_pet && hits.len() <= 2);
+        let mewtwo = |ball, calm| (chance("Mewtwo", ball, calm) * 100.0) as u32;
+        assert_eq!([mewtwo(None, false), mewtwo(Some(items::GREAT), false), mewtwo(Some(items::ULTRA), true)], [19, 29, 59]);
+        assert_eq!(chance("Pidgey", Some(items::ULTRA), true), 1.0);
+    }
+
+    #[test]
+    fn events_come_every_week() {
+        assert_eq!((day(1970, 1, 1), day(2000, 2, 29), day(2026, 12, 24)), (0, 11_016, 20_811));
+        let start = day(2026, 12, 21); // A Monday.
+        let mut kinds = std::collections::HashSet::new();
+        for week in 0..100 {
+            let days: Vec<_> = (0..7).map(|d| event(start + week * 7 + d)).collect();
+            assert_eq!(days[..5].iter().filter(|e| **e == Some(Event::Legend)).count(), 1);
+            assert!(days[..5].iter().all(|e| !matches!(e, Some(Event::Type(_)))));
+            let Some(Event::Type(kind)) = days[5] else { panic!("a weekend without a type") };
+            assert_eq!(days[5], days[6]);
+            kinds.insert(kind);
+        }
+        assert_eq!(kinds.len(), 16);
+    }
+
+    #[test]
+    fn events_bring_the_right_pokemon() {
+        assert!(["Mewtwo", "Mew", "Rayquaza"].iter().all(|n| is_legend(n)));
+        assert!(!["Dragonite", "Metagross", "Arcanine", "Eevee", "My own pet"].iter().any(|n| is_legend(n)));
+        let mut seed = 7;
+        let mut seen = |event| (0..60).map(|_| pick(50, false, None, Some(event), &[], &mut seed).unwrap()).collect::<Vec<_>>();
+        assert!((15..50).contains(&seen(Event::Legend).iter().filter(|n| is_legend(n)).count()));
+        let fire = seen(Event::Type("Fire")).iter().filter(|n| species(n).unwrap().types.contains("Fire")).count();
+        assert!((20..50).contains(&fire), "{fire}");
+        let legends: Vec<_> = pokedex::search("").into_iter().map(|p| p.1).filter(|n| is_legend(n)).collect();
+        assert!((0..60).all(|_| pick(50, false, None, Some(Event::Legend), &legends, &mut seed).is_some()));
     }
 
     #[test]

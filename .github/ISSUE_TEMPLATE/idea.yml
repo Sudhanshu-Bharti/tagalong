@@ -1,0 +1,11 @@
+name: Suggest an idea
+description: Something you would like tagalong to do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: What would it make better or more fun?
+    validations:
+      required: true
