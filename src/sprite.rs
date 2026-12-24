@@ -18,6 +18,21 @@ impl Frame {
         Frame { w, h, px: vec![0; w * h] }
     }
 
+    /// `scale` times as wide and high.
+    pub fn enlarged(&self, scale: usize) -> Self {
+        let mut out = Frame::new(self.w * scale, self.h * scale);
+        for (y, row) in self.px.chunks_exact(self.w).enumerate() {
+            let start = y * scale * out.w;
+            for (to, p) in out.px[start..][..out.w].chunks_exact_mut(scale).zip(row) {
+                to.fill(*p);
+            }
+            for n in 1..scale {
+                out.px.copy_within(start..start + out.w, start + n * out.w);
+            }
+        }
+        out
+    }
+
     fn mirrored(&self) -> Self {
         let mut f = self.clone();
         f.px.chunks_mut(f.w).for_each(|row| row.reverse());
@@ -26,7 +41,7 @@ impl Frame {
 }
 
 /// Frames with how long each one shows, in milliseconds.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Anim {
     pub frames: Vec<(Frame, u32)>,
 }
@@ -51,24 +66,32 @@ pub struct RawPet {
     pub walk_right: Anim,
     pub idle: Anim,
     pub sleep: Anim,
-    pub emotes: Vec<Anim>,
+    pub emotes: Vec<(&'static str, Anim)>,
+    pub looks: Vec<Anim>,
 }
 
 /// Every frame has the same size, with the feet on the bottom row.
 pub struct Pet {
+    /// The size on screen. Frames are `scale` times smaller, which saves a lot of memory.
     pub w: usize,
     pub h: usize,
+    pub scale: usize,
     /// [0..4] indexed by core `brain::Pose` variants.
     pub anims: [Anim; 4],
-    /// Extra animations played as random emotes.
+    /// Everything else it can do.
     pub emotes: Vec<Anim>,
+    /// The name of each emote, and how long it takes in ms.
+    pub tricks: Vec<(&'static str, u32)>,
+    /// Standing still, turned left, half left, half right and right. Empty without art for that.
+    pub looks: Vec<Anim>,
 }
 
 impl Pet {
-    /// Only its shape: dark, with a light edge that shows on any background.
+    /// Only its shape: dark, with a light edge that shows on any background, one screen pixel wide.
     pub fn shadow(&mut self) {
-        for (f, _) in self.anims.iter_mut().chain(&mut self.emotes).flat_map(|a| &mut a.frames) {
-            let old = f.clone();
+        for (f, _) in self.anims.iter_mut().chain(&mut self.emotes).chain(&mut self.looks).flat_map(|a| &mut a.frames) {
+            let old = f.enlarged(self.scale);
+            *f = old.clone();
             let solid = |x: usize, y: usize| x < old.w && y < old.h && old.px[y * old.w + x] >> 24 > 127;
             for (i, p) in f.px.iter_mut().enumerate() {
                 let (x, y) = (i % old.w, i / old.w);
@@ -77,6 +100,7 @@ impl Pet {
                 *p = if !solid(x, y) { 0 } else if inside { 0xff2a_2632 } else { 0xffa8_a4b8 };
             }
         }
+        self.scale = 1;
     }
 }
 
@@ -86,7 +110,10 @@ impl RawPet {
             frames: self.walk_right.frames.iter().map(|(f, ms)| (f.mirrored(), *ms)).collect(),
         });
         let mut all: Vec<Anim> = vec![left, self.walk_right, self.idle, self.sleep];
-        all.extend(self.emotes);
+        let tricks = self.emotes.iter().map(|(name, a)| (*name, a.frames.iter().map(|f| f.1).sum())).collect();
+        all.extend(self.looks);
+        let looks = all.len();
+        all.extend(self.emotes.into_iter().map(|e| e.1));
 
         // Trim padding, but keep each frame's centre column so poses do not jump sideways.
         let boxes: Vec<Bounds> = all.iter().map(|a| bounds(a)).collect();
@@ -94,9 +121,9 @@ impl RawPet {
         let h = boxes.iter().map(|b| b.bottom - b.top).max().unwrap().max(1);
         for (anim, b) in all.iter_mut().zip(&boxes) {
             for (f, _) in &mut anim.frames {
-                let mut out = Frame::new(half * 2 * scale, h * scale);
+                let mut out = Frame::new(half * 2, h);
                 for (i, px) in out.px.iter_mut().enumerate() {
-                    let (x, y) = (i % out.w / scale, i / out.w / scale);
+                    let (x, y) = (i % out.w, i / out.w);
                     let sx = (x + f.w / 2).checked_sub(half);
                     let sy = (y + b.bottom).checked_sub(h);
                     if let (Some(sx), Some(sy)) = (sx, sy)
@@ -114,9 +141,10 @@ impl RawPet {
                 same
             });
         }
-        let mut iter = all.into_iter();
-        let anims = [iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap(), iter.next().unwrap()];
-        Pet { w: half * 2 * scale, h: h * scale, anims, emotes: iter.collect() }
+        let emotes = all.split_off(looks);
+        let looks = all.split_off(4);
+        let Ok(anims) = all.try_into() else { unreachable!("four are left") };
+        Pet { w: half * 2 * scale, h: h * scale, scale, anims, emotes, tricks, looks }
     }
 }
 
@@ -217,7 +245,7 @@ pub fn load_dir(dir: &Path, scale: usize) -> Result<Pet, String> {
     load_pack(dir).map(|p| p.finish(scale)).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-/// Facing sideways all the time. Its three emotes are attacking, being hit and fainting.
+/// Facing sideways all the time. Its emotes are an attack, being hit, fainting, another attack and eating.
 pub fn load_battle(dir: &Path, scale: usize, right: bool) -> Result<Pet, String> {
     let xml = fs::read_to_string(dir.join("AnimData.xml")).map_err(|e| format!("AnimData.xml: {e}"))?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
@@ -238,7 +266,10 @@ pub fn load_battle(dir: &Path, scale: usize, right: bool) -> Result<Pet, String>
     if let Some(last) = faint.frames.last_mut() {
         last.1 = 60_000;
     }
-    Ok(RawPet { walk_left, walk_right, sleep: idle.clone(), idle, emotes: vec![attack, hurt, faint] }.finish(scale))
+    let other = side(&["SpAttack", "Shoot", "Strike", "Swing", "Charge"]).unwrap_or_else(|| attack.clone());
+    let eat = side(&["Eat"]).unwrap_or_else(|| idle.clone());
+    let emotes = vec![("Attack", attack), ("Hurt", hurt), ("Faint", faint), ("Shoot", other), ("Eat", eat)];
+    Ok(RawPet { walk_left, walk_right, sleep: idle.clone(), idle, emotes, looks: Vec::new() }.finish(scale))
 }
 
 /// A tiny synthetic pet for tests that need a Pet without network or disk packs.
@@ -246,11 +277,51 @@ pub fn load_battle(dir: &Path, scale: usize, right: bool) -> Result<Pet, String>
 pub fn test_pet() -> Pet {
     let frame = |c: u32| Frame { w: 4, h: 4, px: vec![c; 16] };
     let anim = |c| Anim { frames: vec![(frame(c), 200), (frame(c), 200)] };
-    Pet { w: 4, h: 4, anims: [anim(0xff0000ff), anim(0xff00ff00), anim(0xffff0000), anim(0xff808080)], emotes: vec![anim(0xffaabb00)] }
+    Pet { w: 4, h: 4, scale: 1, anims: [anim(0xff0000ff), anim(0xff00ff00), anim(0xffff0000), anim(0xff808080)], emotes: vec![anim(0xffaabb00)], tricks: vec![("Hop", 400)], looks: Vec::new() }
 }
 
-/// Animations played now and then, and when clicked.
-pub const EMOTES: &[&str] = &["Attack", "Charge", "Shoot", "Strike", "Swing", "Double", "Rotate", "Hop", "Hurt", "Faint"];
+/// Everything a pet can do besides walking, standing and sleeping. `brain.rs` decides when.
+/// The second row is what about 200 Pokémon have. Of names that share a sheet, the first one counts.
+const EMOTES: &[&str] = &[
+    "Attack", "Charge", "Shoot", "Strike", "Swing", "Double", "Rotate", "Hop", "Hurt", "Faint",
+    "Eat", "Sit", "LookUp", "Nod", "DeepBreath", "Pose", "Wake", "HitGround", "Cringe",
+    "Appeal", "Dance", "Sing", "Shake", "TailWhip", "Emit", "Rumble", "Shock", "Withdraw", "SpAttack",
+];
+
+/// These end in a position that it stays in.
+const HELD: &[&str] = &["Sit", "LookUp", "Pose"];
+
+/// The moods in which its face is shown.
+pub const FACES: &[&str] = &["Normal", "Happy", "Joyous", "Inspired", "Dizzy", "Determined", "Surprised", "Sigh", "Pain"];
+
+pub fn has_face(dir: &Path) -> bool {
+    dir.join("faces/Normal.png").is_file()
+}
+
+/// Its face, if there is art for it.
+pub fn face(dir: &Path, mood: &str) -> Option<Frame> {
+    let open = |mood: &str| read_png(&dir.join("faces").join(format!("{mood}.png"))).ok();
+    open(mood).or_else(|| open("Normal")).filter(|f| f.w == FACE && f.h == FACE)
+}
+
+/// Faces are this many art pixels wide and high.
+pub const FACE: usize = 40;
+
+/// The names of all sheets a pet needs, as its `AnimData.xml` says.
+pub fn sheets(xml: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return Vec::new() };
+    let mut names: Vec<String> = ["Walk", "Idle", "Sleep", "EventSleep"].iter().chain(EMOTES).filter_map(|n| sheet_name(&doc, n)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The name of the sheet with this animation, which may be that of another one.
+fn sheet_name(doc: &roxmltree::Document, name: &str) -> Option<String> {
+    let node = doc.descendants().find(|n| n.has_tag_name("Anim") && text(*n, "Name") == Some(name))?;
+    let name = text(node, "CopyOf").unwrap_or(name);
+    (!name.contains(['/', '\\', ':'])).then(|| name.to_owned())
+}
 
 /// Pictures in the Pokédex are this many art pixels wide and high.
 pub const THUMB: usize = 40;
@@ -291,14 +362,28 @@ fn load_pack(dir: &Path) -> Result<RawPet, String> {
     let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AnimData.xml: {e}"))?;
     let (walk_left, walk_right) = load_walk(dir, &doc)?;
     let first = |name| load_anim(dir, &doc, name).map(|mut rows| rows.swap_remove(0));
-    let idle = first("Idle")
-        .unwrap_or_else(|_| Anim { frames: vec![(walk_right.frames[0].0.clone(), 1000)] });
-    let sleep = first("Sleep").unwrap_or_else(|_| idle.clone());
-    let mut emotes = Vec::new();
+    let mut turned = load_anim(dir, &doc, "Idle").unwrap_or_default();
+    let looks = if turned.len() == 8 { [LEFT, LEFT + 1, RIGHT - 1, RIGHT].map(|row| turned[row].clone()).into() } else { Vec::new() };
+    let idle = if turned.is_empty() {
+        Anim { frames: vec![(walk_right.frames[0].0.clone(), 1000)] }
+    } else {
+        turned.swap_remove(0)
+    };
+    // Waking up starts from the way it lies in EventSleep.
+    let sleep = first("EventSleep").or_else(|_| first("Sleep")).unwrap_or_else(|_| idle.clone());
+    let mut emotes: Vec<(&str, Anim)> = Vec::new();
+    let mut seen = Vec::new();
     for name in EMOTES {
-        if let Ok(a) = first(name) { emotes.push(a); }
+        let sheet = sheet_name(&doc, name);
+        if !seen.contains(&sheet) && let Ok(mut a) = first(name) {
+            if HELD.contains(name) && let Some(last) = a.frames.last_mut() {
+                last.1 += 60_000;
+            }
+            emotes.push((name, a));
+            seen.push(sheet);
+        }
     }
-    Ok(RawPet { walk_left, walk_right, idle, sleep, emotes })
+    Ok(RawPet { walk_left, walk_right, idle, sleep, emotes, looks })
 }
 
 /// Eight rows go counter-clockwise from "towards the viewer".
@@ -473,8 +558,11 @@ mod tests {
         let dir = pack("trim", XML);
         let pet = load_pack(&dir).unwrap().finish(2);
         for a in &pet.anims {
-            assert!(a.frames.iter().any(|(f, _)| f.px[(pet.h - 1) * pet.w..].iter().any(|p| *p != 0)));
-            assert!(a.frames.iter().all(|(f, _)| (f.w, f.h) == (pet.w, pet.h)));
+            assert!(a.frames.iter().any(|(f, _)| f.px[(f.h - 1) * f.w..].iter().any(|p| *p != 0)));
+            assert!(a.frames.iter().all(|(f, _)| (f.w * 2, f.h * 2) == (pet.w, pet.h)));
+            let big = a.frames[0].0.enlarged(2);
+            assert_eq!((big.w, big.h, big.px.len()), (pet.w, pet.h, pet.w * pet.h));
+            assert!(big.px.iter().enumerate().all(|(i, p)| *p == a.frames[0].0.px[i / big.w / 2 * pet.w / 2 + i % big.w / 2]));
             // Both frames look the same, so they become one: 6 + 12 ticks.
             assert_eq!((a.frames.len(), a.frames[0].1), (1, 300));
         }

@@ -3,7 +3,7 @@
 //! shortcut: the pet walks along the screen edge and does not hide for full-screen apps, because
 //! winit exposes neither the Dock/panel nor that state; add native calls per OS if it gets in the way.
 
-use crate::{brain::{Brain, Event}, sprite::{self, Pet}};
+use crate::{brain::{Brain, Event, Pose}, sprite::{self, Pet}};
 use softbuffer::{AlphaMode, Context, Pixel, Surface};
 use std::{num::NonZeroU32, rc::Rc, time::{Duration, Instant}};
 use winit::{
@@ -27,7 +27,7 @@ struct Live {
     /// Screen origin, width and bottom edge.
     screen: (f32, f32, f32),
     last_tick: Instant,
-    shown: Option<(usize, usize)>,
+    shown: Option<((Pose, usize), usize)>,
 }
 
 pub fn run(names: &[String]) {
@@ -82,7 +82,7 @@ impl ApplicationHandler for App {
         let context = Context::new(window.clone()).expect("no drawing context");
         let surface = Surface::new(&context, window.clone()).expect("no drawing surface");
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
-        let brain = Brain::new(&self.name, seed, scale as f32, screen.1 - pet.w as f32, screen.2, pet.emotes.len());
+        let brain = Brain::new(&self.name, seed, scale as f32, screen.1 - pet.w as f32, screen.2, &pet.tricks);
         let mut live = Live { window, surface, pet, brain, screen, last_tick: Instant::now(), shown: None };
         live.fit();
         self.live = Some(live);
@@ -141,11 +141,10 @@ impl Live {
         let (x, y) = (left + self.brain.x, self.brain.y - self.pet.h as f32);
         self.window.set_outer_position(PhysicalPosition::new(x as i32, y as i32));
         let frame = self.brain.frame(&self.pet);
-        let pose_key = if self.brain.pose == crate::brain::Pose::Emote { 4 + self.brain.emote_idx() } else { self.brain.pose as usize };
-        let now = (pose_key, frame);
+        let now = (self.brain.shows(), frame);
         if self.shown != Some(now) {
             let px = self.brain.frame_pixels(&self.pet);
-            match draw(&mut self.surface, self.pet.w, px) {
+            match draw(&mut self.surface, self.pet.w, &px) {
                 Ok(()) => self.shown = Some(now),
                 Err(e) => eprintln!("draw: {e}"),
             }
@@ -177,7 +176,7 @@ impl Live {
                 Ok(pet) => {
                     self.pet = pet;
                     self.brain.set_name(name);
-                    self.brain.set_emotes(self.pet.emotes.len());
+                    self.brain.set_tricks(&self.pet.tricks);
                     self.fit();
                     return name.clone();
                 }

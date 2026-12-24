@@ -2,7 +2,7 @@
 //! The compositor blends the pets, clicks on their transparent pixels fall through,
 //! and they never take focus. Between ticks the thread is asleep.
 
-use crate::{brain::{Brain, Event, Pose}, sprite::{self, Frame, Pet}, dex, items, state, update::{self, Update}};
+use crate::{brain::{Brain, Event, Pose}, sprite::{self, FACE, Frame, Pet}, dex, effects, fetch, items, state, update::{self, Update}};
 use std::{cell::RefCell, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::{Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use windows_sys::{
     Win32::{
@@ -38,7 +38,7 @@ pub struct App {
     /// The pet under the mouse, and since when.
     hover: Option<(HWND, Instant)>,
     /// What the card says now, to repaint only when that changes.
-    carded: Option<(String, u32)>,
+    carded: Option<(String, u32, &'static str)>,
     wild: Option<Wild>,
     /// Time until a wild Pokémon turns up.
     next_wild: u32,
@@ -58,8 +58,10 @@ struct Walker {
     bitmap: HBITMAP,
     bits: *mut u32,
     last_tick: Instant,
-    shown: Option<((usize, usize), i32, i32)>,
+    shown: Option<(((Pose, usize), usize), i32, i32)>,
     grab: Option<Grab>,
+    /// The mouse is near while it stands still.
+    near: bool,
     evolving: Option<Evolving>,
     /// It is in its Mega form until then.
     mega_until: Option<Instant>,
@@ -67,6 +69,10 @@ struct Walker {
     fighting: bool,
     /// Health to show above its head, from 0 to 1.
     hp: Option<f32>,
+    /// When it was hit, and with which type of attack.
+    hit: Option<(Instant, &'static str)>,
+    /// How it feels, and until when.
+    mood: Option<(&'static str, Instant)>,
     alpha: u8,
 }
 
@@ -107,6 +113,8 @@ const MENU_UPDATE: usize = 7;
 const MENU_REPORT: usize = 8;
 const MENU_PETS: usize = 100;
 
+/// Before the name in the list of downloads: the rest of the art for a pet that is there already.
+const MORE: &str = "+";
 /// Its place in the list of downloads, like `WILD`.
 const UPDATE: &str = "!";
 /// Timer of the host window: look for a newer version soon after the start, then once a day.
@@ -124,6 +132,11 @@ static RESTART: AtomicBool = AtomicBool::new(false);
 const SLACK: i32 = 32;
 
 const MEGA_TIME: Duration = Duration::from_secs(5 * 60);
+
+/// A pet standing still looks at the mouse from this far, in pixels at 100% scaling.
+const NEAR: f32 = 260.0;
+/// How often it checks where the mouse is then, in ms.
+const LOOK_MS: u32 = 150;
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_FETCHED: u32 = WM_USER + 2;
@@ -289,6 +302,7 @@ impl App {
             }
             let w = &self.party[i];
             let wait = if w.evolving.is_some() || w.grab.as_ref().is_some_and(|g| g.moved) { 16 } else { w.brain.wait(&w.pet, self.ground.1) };
+            let wait = if w.hit.is_some() { wait.min(33) } else if w.near { wait.min(LOOK_MS) } else { wait };
             SetTimer(hwnd, 1, if self.hover.is_some_and(|h| h.0 == hwnd) { wait.min(100) } else { wait }, None);
         }
     }
@@ -322,15 +336,28 @@ impl App {
                 return;
             }
             let dpi = GetDpiForWindow(p.hwnd) as i32;
-            let (cw, ch) = card_size(&p.name, dpi);
+            let mood = self.mood(i);
             let p = &self.party[i];
+            let (cw, ch) = card_size(&p.name, sprite::has_face(&p.art_dir()), dpi);
             self.place_card(p, cw, ch);
-            let now = Some((p.title().to_owned(), p.brain.xp));
+            let now = Some((p.title().to_owned(), p.brain.xp, mood));
             if self.carded != now {
                 self.carded = now;
                 InvalidateRect(self.card, null(), FALSE);
             }
             ShowWindow(self.card, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// How a pet feels now: one of `sprite::FACES`.
+    fn mood(&self, i: usize) -> &'static str {
+        let w = &self.party[i];
+        match w.mood {
+            Some((mood, until)) if until > Instant::now() => mood,
+            _ if w.brain.pose == Pose::Sleep => "Sigh",
+            _ if w.brain.pose == Pose::Emote => "Happy",
+            _ if self.wild.is_some() => "Determined",
+            _ => "Normal",
         }
     }
 
@@ -385,6 +412,10 @@ impl App {
             SetTimer(w.hwnd, 1, 16, None);
         }
         self.party.push(w);
+        if !fetch::is_complete(&sprite::packs_dir().join(name)) && crate::pokedex::lookup(name).is_some() {
+            let name = name.to_owned();
+            self.start_download(&format!("{MORE}{name}"), move || fetch::complete(&name));
+        }
         Ok(())
     }
 
@@ -427,6 +458,8 @@ impl App {
             Event::Evolve { level, into } => (level, Some(into)),
         };
         w.brain.save();
+        self.party[i].feel("Inspired", 60);
+        let w = &self.party[i];
         // With its evolved form already walking around, it waits.
         if let Some(into) = into.filter(|into| w.evolving.is_none() && !w.fighting && !self.is_out(into))
             && self.has_form(into, w.shiny)
@@ -462,7 +495,9 @@ impl App {
                 let brain = &mut self.party[i].brain;
                 let (have, need) = state::progress(brain.xp);
                 let event = brain.gain_xp(need - have);
-                brain.cheer();
+                if !brain.act("Eat") {
+                    brain.cheer();
+                }
                 self.handle_event(i, event);
             }
             return None;
@@ -542,6 +577,18 @@ impl App {
             self.wild_arrives(result);
             return None;
         }
+        // Without it, the pet stays as it is, and this is tried again the next time it comes out.
+        if let Some(name) = name.strip_prefix(MORE) {
+            let ready = |w: &&mut Walker| w.name == name && w.evolving.is_none() && !w.fighting && w.grab.is_none();
+            if let Some(w) = self.party.iter_mut().find(ready)
+                && result.is_ok()
+                && let scale = w.brain.scale as usize
+                && let Ok(art) = sprite::load_dir(&w.art_dir(), scale)
+            {
+                w.wear(art, scale);
+            }
+            return None;
+        }
         if let Some(w) = self.party.iter_mut().find(|w| state::mega(&w.name).is_some_and(|m| m.title == name)) {
             return match result {
                 Err(e) => Some(Err(e)),
@@ -611,7 +658,7 @@ impl Walker {
                 hwnd,
                 name: name.to_owned(),
                 shiny: state::is_shiny(name),
-                brain: Brain::new(name, seed, scale as f32, screen - pet.w as f32, floor, pet.emotes.len()),
+                brain: Brain::new(name, seed, scale as f32, screen - pet.w as f32, floor, &pet.tricks),
                 pet,
                 dc: CreateCompatibleDC(null_mut()),
                 bitmap: null_mut(),
@@ -619,10 +666,13 @@ impl Walker {
                 last_tick: Instant::now(),
                 shown: None,
                 grab: None,
+                near: false,
                 evolving: None,
                 mega_until: None,
                 fighting: false,
                 hp: None,
+                hit: None,
+                mood: None,
                 alpha: 255,
             };
             w.make_canvas(w.pet.w, w.pet.h);
@@ -655,8 +705,8 @@ impl Walker {
 
     /// The first row of its box that shows something when it stands still.
     fn head(&self) -> usize {
-        let f = self.still();
-        f.px.iter().position(|p| *p != 0).unwrap_or(0) / f.w
+        let f = &self.pet.anims[Pose::Idle as usize].frames[0].0;
+        self.pet.scale * (f.px.iter().position(|p| *p != 0).unwrap_or(0) / f.w)
     }
 
     /// What the card calls it.
@@ -664,9 +714,28 @@ impl Walker {
         self.mega_until.and_then(|_| state::mega(&self.name)).map_or(&self.name, |m| m.title)
     }
 
+    fn feel(&mut self, mood: &'static str, seconds: u64) {
+        self.mood = Some((mood, Instant::now() + Duration::from_secs(seconds)));
+    }
+
+    /// Standing still, it turns to the mouse, but never away from the viewer.
+    fn look(&mut self) {
+        self.near = false;
+        self.brain.look = 0;
+        if self.brain.pose != Pose::Idle || self.fighting || self.pet.looks.is_empty() {
+            return;
+        }
+        let at = mouse();
+        let (dx, dy) = (at.x as f32 - self.centre(), at.y as f32 - (self.brain.y - self.pet.h as f32 / 2.0));
+        self.near = dx.hypot(dy) < NEAR * unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
+        if self.near {
+            self.brain.look = look(dx, dy.abs().max(self.pet.w as f32 / 2.0));
+        }
+    }
+
     /// How it looks standing still.
-    fn still(&self) -> &Frame {
-        &self.pet.anims[Pose::Idle as usize].frames[0].0
+    fn still(&self) -> Frame {
+        self.pet.anims[Pose::Idle as usize].frames[0].0.enlarged(self.pet.scale)
     }
 
     fn step(&mut self, (screen, floor): (f32, f32)) -> Event {
@@ -682,25 +751,36 @@ impl Walker {
         if self.evolving.is_some() || self.fighting && self.brain.goal.is_none() {
             self.brain.stay();
         }
-        self.brain.step(dt, width, floor)
+        let event = self.brain.step(dt, width, floor);
+        self.look();
+        event
     }
 
     unsafe fn paint(&mut self) {
         if let Some(e) = &self.evolving {
-            let f = evolve_frame(self.still(), &e.pet.anims[Pose::Idle as usize].frames[0].0, e.since.elapsed().as_millis() as u32);
+            let f = evolve_frame(&self.still(), &e.pet.anims[Pose::Idle as usize].frames[0].0.enlarged(e.pet.scale), e.since.elapsed().as_millis() as u32);
             let (x, y) = (self.centre() as i32 - f.w as i32 / 2, self.brain.y as i32 - f.h as i32);
             unsafe { self.show(&f.px, f.w, f.h, x, y, true) };
             return;
         }
         let frame = self.brain.frame(&self.pet);
-        let pose_key = if self.brain.pose == Pose::Emote { 4 + self.brain.emote_idx() } else { self.brain.pose as usize };
-        let (x, y) = self.corner();
-        let new = Some(((pose_key, frame), x, y));
+        let (mut x, y) = self.corner();
+        if let Some((since, _)) = self.hit {
+            let ms = since.elapsed().as_millis() as u32;
+            // It shakes at first.
+            if ms < effects::MS / 2 {
+                x += if ms / 50 % 2 == 0 { 2 } else { -2 } * self.brain.scale as i32;
+            } else if ms >= effects::MS {
+                self.hit = None;
+            }
+            self.shown = None;
+        }
+        let new = Some(((self.brain.shows(), frame), x, y));
         if self.shown == new {
             return;
         }
         let moved = self.shown.is_none_or(|s| (s.1.div_euclid(SLACK), s.2) != (x.div_euclid(SLACK), y));
-        unsafe { self.show(self.brain.frame_pixels(&self.pet), self.pet.w, self.pet.h, x, y, moved) };
+        unsafe { self.show(&self.brain.frame_pixels(&self.pet), self.pet.w, self.pet.h, x, y, moved) };
         self.shown = new;
     }
 
@@ -725,6 +805,12 @@ impl Walker {
                     }
                 }
             }
+            if let Some((since, kind)) = self.hit {
+                let (s, head) = (self.brain.scale, self.head());
+                let middle = (shift + w as i32 / 2, (head + h) as i32 / 2);
+                let reach = (h - head) as f32 / 2.0 + 6.0 * s;
+                effects::draw(bits, size.cx as usize, middle, reach, s as i32, kind, since.elapsed().as_millis() as u32);
+            }
             let at = POINT { x: x - shift, y };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: self.alpha, AlphaFormat: AC_SRC_ALPHA as u8,
@@ -746,7 +832,7 @@ impl Walker {
     fn wear(&mut self, pet: Pet, scale: usize) {
         self.brain.x += (self.pet.w as f32 - pet.w as f32) / 2.0;
         self.brain.scale = scale as f32;
-        self.brain.set_emotes(pet.emotes.len());
+        self.brain.set_tricks(&pet.tricks);
         self.pet = pet;
         unsafe { self.make_canvas(self.pet.w, self.pet.h) };
     }
@@ -773,6 +859,7 @@ impl Walker {
                 state::carry_xp(self.brain.xp, &into);
                 self.brain.set_name(&into);
                 self.shiny = state::is_shiny(&into);
+                self.feel("Inspired", 180);
                 let old = std::mem::replace(&mut self.name, into);
                 Some(format!("{old} evolved into {}!", self.name))
             }
@@ -780,8 +867,19 @@ impl Walker {
             Form::Normal => { self.mega_until = None; None }
         };
         self.wear(e.pet, self.brain.scale as usize);
-        self.brain.cheer();
+        self.brain.celebrate();
         news
+    }
+}
+
+/// Which way to turn, as in `Brain::look`, for something `dx` to the right and `dy` away up or down.
+fn look(dx: f32, dy: f32) -> usize {
+    match dx / dy {
+        r if r < -1.8 => 1,
+        r if r < -0.5 => 2,
+        r if r <= 0.5 => 0,
+        r if r <= 1.8 => 3,
+        _ => 4,
     }
 }
 
@@ -940,8 +1038,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }),
             WM_LBUTTONUP => {
                 with_pet(hwnd, |a, i| {
-                    if a.party[i].grab.take().is_some_and(|g| !g.moved) {
-                        a.party[i].brain.cheer();
+                    match a.party[i].grab.take() {
+                        Some(g) if !g.moved => a.party[i].brain.cheer(),
+                        Some(_) => a.party[i].feel("Surprised", 15),
+                        None => {}
                     }
                 });
                 ReleaseCapture();
@@ -1120,8 +1220,28 @@ unsafe fn start_with_windows(key: PCWSTR, on: bool) -> bool {
 /// Long enough that a mouse passing over the pet on its way to the taskbar shows nothing.
 const CARD_DELAY: u128 = 300;
 
-fn card_size(name: &str, dpi: i32) -> (i32, i32) {
-    (250 * dpi / 96, if state::evolution(name).is_some() || state::mega(name).is_some() || !state::stones(name).is_empty() { 94 } else { 72 } * dpi / 96)
+fn card_size(name: &str, face: bool, dpi: i32) -> (i32, i32) {
+    let (left, high) = face_size(face, dpi);
+    (250 * dpi / 96 + left, high.max(if state::evolution(name).is_some() || state::mega(name).is_some() || !state::stones(name).is_empty() { 94 } else { 72 } * dpi / 96))
+}
+
+/// The room a face takes on the left of a card, and the height it needs. Whole screen pixels per art pixel.
+fn face_size(face: bool, dpi: i32) -> (i32, i32) {
+    let side = FACE as i32 * (2 * dpi / 96).max(1);
+    if face { (side + 7 * dpi / 96, side + 14 * dpi / 96) } else { (0, 0) }
+}
+
+unsafe fn draw_face(dc: HDC, face: Option<Frame>, dpi: i32) {
+    let Some(face) = face else { return };
+    let (side, pad) = (FACE as i32 * (2 * dpi / 96).max(1), 7 * dpi / 96);
+    unsafe {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: FACE as i32, biHeight: -(FACE as i32), biPlanes: 1, biBitCount: 32, ..zeroed()
+        };
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(dc, pad, pad, side, side, 0, 0, FACE as i32, FACE as i32, face.px.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+    }
 }
 
 unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1137,8 +1257,9 @@ unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 wild.draw_card(dc, GetDpiForWindow(hwnd) as i32);
                 return Some(());
             }
-            let p = a.party.iter().find(|w| w.hwnd == hover.0)?;
-            draw_card(dc, GetDpiForWindow(hwnd) as i32, &p.name, p.title(), p.shiny, p.brain.xp, accent(&p.pet));
+            let i = a.party.iter().position(|w| w.hwnd == hover.0)?;
+            let p = &a.party[i];
+            draw_card(dc, GetDpiForWindow(hwnd) as i32, &p.name, p.title(), p.shiny, p.brain.xp, accent(&p.pet), sprite::face(&p.art_dir(), a.mood(i)));
             Some(())
         });
         EndPaint(hwnd, &ps);
@@ -1146,16 +1267,17 @@ unsafe extern "system" fn card_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, title: &str, shiny: bool, xp: u32, accent: u32) {
+unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, title: &str, shiny: bool, xp: u32, accent: u32, face: Option<Frame>) {
     let s = |n: i32| n * dpi / 96;
-    let (w, h) = card_size(name, dpi);
-    let (pad, right) = (s(14), w - s(14));
+    let (w, h) = card_size(name, face.is_some(), dpi);
+    let (pad, right) = (face_size(face.is_some(), dpi).0 + s(14), w - s(14));
     let (got, need) = state::progress(xp);
     let fill = |left, top, right, bottom, color| unsafe { fill(dc, RECT { left, top, right, bottom }, color) };
     let write = |text: &str, right, top: i32, size: i32, weight, color, align| unsafe {
         write(dc, text, RECT { left: pad, top: s(top), right, bottom: s(top + size * 3 / 2) }, s(size), weight, color, align)
     };
     fill(0, 0, w, h, BACK);
+    unsafe { draw_face(dc, face, dpi) };
     let star = if shiny { "\u{2605} " } else { "" };
     write(&format!("{star}{title}"), right - s(62), 9, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
     write(&format!("Lv. {}", state::level(xp)), right, 9, 16, FW_SEMIBOLD, accent, DT_RIGHT);
@@ -1312,17 +1434,22 @@ mod tests {
     #[test]
     fn card_bar_shows_progress_to_the_next_level() {
         // Level 6 at 55 / 110 XP: the bar is half full.
-        let (w, h) = card_size("Charmander", 96);
+        let (w, h) = card_size("Charmander", false, 96);
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let (bitmap, bits) = canvas(dc, w, h);
-            draw_card(dc, 96, "Charmander", "Charmander", false, 305, 0x3070f0);
+            draw_card(dc, 96, "Charmander", "Charmander", false, 305, 0x3070f0, None);
             GdiFlush();
             let row = std::slice::from_raw_parts(bits.add((w * 42) as usize), w as usize);
             assert_eq!(row.iter().filter(|p| **p & 0xffffff == 0xf07030).count() as i32, (w - 28) / 2);
             DeleteDC(dc);
             DeleteObject(bitmap);
         }
+    }
+
+    #[test]
+    fn it_turns_to_the_side_the_mouse_is_on() {
+        assert_eq!([-900.0, -100.0, 0.0, 100.0, 900.0].map(|dx| look(dx, 100.0)), [1, 2, 0, 3, 4]);
     }
 
     #[test]

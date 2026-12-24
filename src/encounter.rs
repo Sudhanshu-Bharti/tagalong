@@ -17,6 +17,8 @@ pub(super) struct Wild {
     calm: bool,
     /// The pet has already used a berry to get back up.
     revived: bool,
+    /// The next round starts this much later, in ms.
+    pause: u32,
     /// What it left on the ground when it was beaten.
     found: Option<&'static str>,
     /// Something in the bag helps to catch it.
@@ -58,6 +60,10 @@ const LEGEND_FILE: &str = "legend";
 const ATTACK: usize = 0;
 const HURT: usize = 1;
 const FAINT: usize = 2;
+const ATTACK_2: usize = 3;
+const EAT: usize = 4;
+/// Time for a berry.
+const EAT_MS: u32 = 1200;
 
 impl App {
     /// `ms` have passed with the pets in sight. Lets a wild Pokémon turn up now and then.
@@ -104,7 +110,7 @@ impl App {
         }
         self.wild = Some(Wild {
             me, level, stage: Stage::Roaming, ms: 0, balls: BALLS, ball: None,
-            calm: false, revived: false, found: None, help: false, card: Default::default(),
+            calm: false, revived: false, pause: 0, found: None, help: false, card: Default::default(),
         });
     }
 
@@ -167,7 +173,7 @@ impl App {
         let (wobbles, caught) = wild::throw_ball(wild::chance(&w.me.name, ball, w.calm), &mut self.seed);
         w.balls -= 1;
         w.ball = ball;
-        let (bw, bh) = ball_box(w.me.still(), w.me.brain.scale as usize);
+        let (bw, bh) = ball_box(&w.me.still(), w.me.brain.scale as usize);
         unsafe { w.me.make_canvas(bw, bh) };
         w.enter(Stage::Ball { wobbles, caught });
     }
@@ -180,6 +186,7 @@ impl App {
             if item == items::RAZZ {
                 w.calm = true;
                 w.enter(Stage::Tired);
+                w.me.play(EAT, EAT_MS);
             } else {
                 self.throw(&mut w, Some(item));
             }
@@ -211,7 +218,7 @@ impl App {
                 return self.drop_wild(w);
             }
             if let Stage::Ball { wobbles, caught } = w.stage {
-                let f = ball_frame(w.me.still(), w.me.brain.scale as usize, w.ms, wobbles, caught, ball_color(w.ball));
+                let f = ball_frame(&w.me.still(), w.me.brain.scale as usize, w.ms, wobbles, caught, ball_color(w.ball));
                 let (x, y) = (w.me.centre() as i32 - f.w as i32 / 2, w.me.brain.y as i32 - f.h as i32);
                 w.me.show(&f.px, f.w, f.h, x, y, true);
             } else {
@@ -259,13 +266,18 @@ impl App {
                 };
                 // About ten seconds, however many hits it takes.
                 let turn = (10_000 / hits.len() as u32).clamp(200, 1000);
+                let ms = ms.saturating_sub(w.pause);
+                if ms == 0 && w.pause > 0 {
+                    return true;
+                }
                 if *half < hits.len() * 2 && ms >= *half as u32 * turn / 2 {
                     let hit = &hits[*half / 2];
                     let (from, to) = if hit.by_pet { (p, &mut w.me) } else { (&mut w.me, p) };
                     if *half % 2 == 0 {
-                        from.play(ATTACK, turn);
+                        from.play(if *half % 8 < 4 { ATTACK } else { ATTACK_2 }, turn);
                     } else {
                         to.hp = Some(hit.left);
+                        to.hit = Some((Instant::now(), hit.kind));
                         to.shown = None;
                         to.play(HURT, turn / 2);
                     }
@@ -278,13 +290,15 @@ impl App {
                         let left = [0.5, hits.iter().rev().find(|h| h.by_pet).map_or(1.0, |h| h.left)];
                         let mine = Fighter::new(&p.name, state::level(p.brain.xp));
                         *hits = wild::battle(&mine, &Fighter::new(&w.me.name, w.level), left, &mut self.seed);
-                        (*half, w.ms, w.revived) = (0, 0, true);
+                        (*half, w.ms, w.revived, w.pause) = (0, 0, true, EAT_MS);
                         (p.hp, p.shown) = (Some(left[0]), None);
+                        p.play(EAT, EAT_MS);
                         let news = format!("{} ate an Oran Berry and got back up!", p.name);
                         unsafe { SetTimer(pet, 1, 16, None) };
                         self.announce(&news);
                     } else {
                         (p.hp, w.me.hp, w.me.shown) = (None, None, None);
+                        p.feel("Dizzy", 180);
                         p.play(FAINT, FAINT_MS + 1000);
                         unsafe { SetTimer(pet, 1, 16, None) };
                         w.enter(Stage::Leaving(Some(pet)));
@@ -326,8 +340,9 @@ impl App {
         }
         dex::refresh();
         if let Some(i) = self.release(pet) {
+            self.party[i].feel("Joyous", 180);
             let brain = &mut self.party[i].brain;
-            brain.cheer();
+            brain.celebrate();
             let event = brain.gain_xp(wild::reward(&w.me.name, w.level));
             brain.save();
             self.handle_event(i, event);
@@ -348,7 +363,8 @@ impl App {
         let place = if self.party.len() < sprite::PARTY && self.add(name).is_ok() {
             let new = self.party.last_mut().expect("just added");
             new.brain.x = w.me.brain.x;
-            new.brain.cheer();
+            new.feel("Surprised", 60);
+            new.brain.celebrate();
             "It joined your party."
         } else {
             "Your party is full, so it is waiting in the Pok\u{e9}dex."
@@ -402,7 +418,8 @@ impl App {
         };
         unsafe {
             let dpi = GetDpiForWindow(hwnd) as i32;
-            self.place_card(&w.me, 250 * dpi / 96, 80 * dpi / 96);
+            let face = face_size(w.shows_face(), dpi).0;
+            self.place_card(&w.me, 250 * dpi / 96 + face, 94 * dpi / 96);
             if w.card != card {
                 w.card = card;
                 InvalidateRect(self.card, null(), FALSE);
@@ -419,15 +436,24 @@ impl Wild {
         self.help = items::all().iter().any(|i| [items::GREAT, items::ULTRA].contains(&i.0) || i.0 == items::RAZZ && !self.calm);
     }
 
+    /// Not while it is only a shadow.
+    fn shows_face(&self) -> bool {
+        matches!(self.stage, Stage::Tired) && sprite::has_face(&sprite::wild_dir())
+    }
+
     pub(super) unsafe fn draw_card(&self, dc: HDC, dpi: i32) {
         let s = |n: i32| n * dpi / 96;
-        let (w, h) = (250 * dpi / 96, 80 * dpi / 96);
-        let line = |top, bottom| RECT { left: s(14), top: s(top), right: w - s(14), bottom: s(bottom) };
+        let left = face_size(self.shows_face(), dpi).0;
+        let (w, h) = (250 * dpi / 96 + left, 94 * dpi / 96);
+        let line = |top, bottom| RECT { left: left + s(14), top: s(top), right: w - s(14), bottom: s(bottom) };
         unsafe {
             fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, BACK);
-            write(dc, &self.card[0], line(9, 33), s(16), FW_SEMIBOLD, TEXT, DT_LEFT);
-            write(dc, &self.card[1], line(34, 52), s(12), FW_NORMAL, DIM, DT_LEFT);
-            write(dc, &self.card[2], line(53, 71), s(12), FW_NORMAL, ACCENT, DT_LEFT);
+            if left > 0 {
+                draw_face(dc, sprite::face(&sprite::wild_dir(), if self.calm { "Happy" } else { "Pain" }), dpi);
+            }
+            write(dc, &self.card[0], line(14, 38), s(16), FW_SEMIBOLD, TEXT, DT_LEFT);
+            write(dc, &self.card[1], line(41, 59), s(12), FW_NORMAL, DIM, DT_LEFT);
+            write(dc, &self.card[2], line(60, 78), s(12), FW_NORMAL, ACCENT, DT_LEFT);
         }
     }
 }

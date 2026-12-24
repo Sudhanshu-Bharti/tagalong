@@ -98,11 +98,17 @@ impl Fighter {
         (2 * self.species.stats[i] * self.level as u32) as f32 / 100.0 + 5.0
     }
 
+    /// The type it attacks with: the better one of its own, and how well that works.
+    fn best_type(&self, other: &Fighter) -> (&'static str, f32) {
+        let all = self.species.types.split('/').map(|t| (t, effect(t, other.species.types)));
+        all.max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or(("Normal", 1.0))
+    }
+
     /// The share of `other`'s health that one hit takes, by the formula of the games.
     fn hit(&self, other: &Fighter) -> f32 {
         // Its better kind of attack, with the better of its types. Something always gets through.
         let force = (self.stat(1) / other.stat(2)).max(self.stat(3) / other.stat(4));
-        let effect = self.species.types.split('/').map(|t| effect(t, other.species.types)).fold(0.25, f32::max);
+        let effect = self.best_type(other).1.max(0.25);
         // A weak move, so that a battle lasts long enough to watch.
         let damage = ((2.0 * self.level as f32 / 5.0 + 2.0) * 25.0 * force / 50.0 + 2.0) * 1.5 * effect;
         // No battle takes a single hit.
@@ -114,6 +120,8 @@ pub struct Hit {
     pub by_pet: bool,
     /// Health the other one has left, from 1 to 0.
     pub left: f32,
+    /// The type of the attack.
+    pub kind: &'static str,
 }
 
 /// The whole battle. The last hit leaves the loser at 0.
@@ -125,7 +133,8 @@ pub fn battle(pet: &Fighter, wild: &Fighter, mut left: [f32; 2], seed: &mut u32)
         let power = if by_pet { pet.hit(wild) } else { wild.hit(pet) };
         let left = &mut left[by_pet as usize];
         *left = (*left - power * random(seed, 85, 101) as f32 / 100.0).max(0.0);
-        hits.push(Hit { by_pet, left: *left });
+        let kind = if by_pet { pet.best_type(wild) } else { wild.best_type(pet) }.0;
+        hits.push(Hit { by_pet, left: *left, kind });
         by_pet = !by_pet;
     }
     hits
@@ -308,6 +317,9 @@ mod tests {
         let mut seed = 7;
         let hits = battle(&Fighter::new("Charmander", 10), &Fighter::new("Squirtle", 10), [1.0, 0.01], &mut seed);
         assert!(hits.last().unwrap().by_pet && hits.len() <= 2);
+        assert_eq!(hits.last().unwrap().kind, "Fire");
+        let hits = battle(&Fighter::new("Charizard", 40), &Fighter::new("Bulbasaur", 10), [1.0; 2], &mut seed);
+        assert!(["Fire", "Flying"].contains(&hits[0].kind));
         let mewtwo = |ball, calm| (chance("Mewtwo", ball, calm) * 100.0) as u32;
         assert_eq!([mewtwo(None, false), mewtwo(Some(items::GREAT), false), mewtwo(Some(items::ULTRA), true)], [19, 29, 59]);
         assert_eq!(chance("Pidgey", Some(items::ULTRA), true), 1.0);

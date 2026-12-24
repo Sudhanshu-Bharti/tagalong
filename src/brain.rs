@@ -27,6 +27,13 @@ const WALK: f32 = 15.0;
 /// Speed when it has a goal.
 const RUN: f32 = 90.0;
 
+/// Tricks that have their own moment, so they are never picked at random.
+const SPECIAL: &[&str] = &["Hurt", "Faint", "Wake", "HitGround", "Cringe"];
+/// Everyday things. A pet that can do them does them more often than fighting moves.
+const EVERYDAY: &[&str] = &["Eat", "Sit", "LookUp", "Nod", "DeepBreath", "Pose", "Appeal", "Dance", "Sing"];
+/// To celebrate with, the best first.
+const HAPPY: &[&str] = &["Appeal", "Dance", "Pose", "Rotate", "Hop"];
+
 /// xorshift32: good enough to look unplanned. The seed must not be 0.
 pub fn random(seed: &mut u32, lo: u32, hi: u32) -> u32 {
     *seed ^= *seed << 13;
@@ -47,7 +54,10 @@ pub struct Brain {
     pub scale: f32,
     seed: u32,
     emote_idx: usize,
-    n_emotes: usize,
+    /// The name and length of each emote.
+    tricks: Vec<(&'static str, u32)>,
+    /// Which of `Pet::looks` it shows while standing, counted from 1, or 0 to face the viewer.
+    pub look: usize,
     pub xp: u32,
     xp_timer: u32,
     /// Until it can greet another pet again.
@@ -58,11 +68,11 @@ pub struct Brain {
 }
 
 impl Brain {
-    pub fn new(name: &str, seed: u32, scale: f32, width: f32, floor: f32, n_emotes: usize) -> Self {
+    pub fn new(name: &str, seed: u32, scale: f32, width: f32, floor: f32, tricks: &[(&'static str, u32)]) -> Self {
         let xp = state::load_xp(name);
         let mut b = Brain {
             x: 0.0, y: floor, vy: 0.0, pose: Pose::Idle, pose_left: 2000, anim_ms: 0,
-            scale, seed: seed | 1, emote_idx: 0, n_emotes, xp, xp_timer: 0, meet_left: 5000, goal: None,
+            scale, seed: seed | 1, emote_idx: 0, tricks: tricks.to_vec(), look: 0, xp, xp_timer: 0, meet_left: 5000, goal: None,
             name: name.to_owned(),
         };
         b.x = b.rand(0, width.max(1.0) as u32) as f32;
@@ -150,7 +160,12 @@ impl Brain {
             self.vy += 500.0 * self.scale * s;
             self.y += self.vy * s;
             if self.y >= floor {
+                // Dropped from high up, not just hopping.
+                let hard = self.vy > 200.0 * self.scale;
                 (self.y, self.vy) = (floor, 0.0);
+                if hard {
+                    self.act("HitGround");
+                }
             }
         }
         event
@@ -162,6 +177,34 @@ impl Brain {
         self.set(Pose::Emote, ms);
     }
 
+    /// Do this trick for as long as it takes. False if it has no art for it.
+    pub fn act(&mut self, trick: &str) -> bool {
+        let Some(i) = self.tricks.iter().position(|t| t.0 == trick) else { return false };
+        let (_, once) = self.tricks[i];
+        let ms = match trick {
+            "Sit" => self.rand(8_000, 25_000),
+            "LookUp" => self.rand(3_000, 6_000),
+            "Pose" => 1_800,
+            "Cringe" => 800,
+            "Wake" | "HitGround" | "DeepBreath" => once,
+            // Always to the end, so that no trick stops halfway.
+            _ => (self.rand(1_500, 3_500) / once.max(1)).max(1) * once,
+        };
+        self.play(i, ms);
+        true
+    }
+
+    /// The trick it is doing now.
+    pub fn trick(&self) -> Option<&'static str> {
+        self.tricks.get(self.emote_idx).filter(|_| self.pose == Pose::Emote).map(|t| t.0)
+    }
+
+    /// Jump for joy.
+    pub fn celebrate(&mut self) {
+        self.cheer();
+        let _ = HAPPY.iter().any(|t| self.act(t));
+    }
+
     /// Clicked: cheer and earn XP. On Windows, battles give the XP instead.
     #[cfg(not(windows))]
     pub fn poke(&mut self) -> Event {
@@ -169,12 +212,11 @@ impl Brain {
         self.gain_xp(10)
     }
 
-    /// Wake up, hop, and play the next emote.
+    /// Hop, and do the next trick. Asleep, it gets a fright instead.
     pub fn cheer(&mut self) {
-        if self.n_emotes > 0 {
-            self.emote_idx = (self.emote_idx + 1) % self.n_emotes;
-            self.set(Pose::Emote, 1500);
-        } else {
+        let next = (1..=self.tricks.len()).map(|i| (self.emote_idx + i) % self.tricks.len()).find(|i| !SPECIAL.contains(&self.tricks[*i].0));
+        let startled = self.pose == Pose::Sleep && self.act("Cringe");
+        if !startled && !next.is_some_and(|i| self.act(self.tricks[i].0)) {
             self.set(Pose::Idle, 2500);
         }
         if self.vy == 0.0 {
@@ -188,7 +230,9 @@ impl Brain {
         let met = gap.abs() < 24.0 * self.scale && free(self) && free(other);
         if met {
             for b in [self, other] {
-                b.cheer();
+                if !b.act("Nod") {
+                    b.cheer();
+                }
                 b.meet_left = 60_000;
             }
         }
@@ -218,7 +262,8 @@ impl Brain {
             &pet.emotes[self.emote_idx % pet.emotes.len()]
         } else {
             let i = if self.pose == Pose::Emote { Pose::Idle as usize } else { self.pose as usize };
-            &pet.anims[i]
+            let turned = self.look.checked_sub(1).filter(|_| i == Pose::Idle as usize).and_then(|l| pet.looks.get(l));
+            turned.unwrap_or(&pet.anims[i])
         }
     }
 
@@ -226,18 +271,23 @@ impl Brain {
         self.anim(pet).at(self.anim_ms).0
     }
 
-    pub fn emote_idx(&self) -> usize { self.emote_idx }
+    /// Different for every animation it can show.
+    pub fn shows(&self) -> (Pose, usize) {
+        (self.pose, match self.pose { Pose::Emote => self.emote_idx, Pose::Idle => self.look, _ => 0 })
+    }
 
-    pub fn set_emotes(&mut self, n: usize) {
-        self.n_emotes = n;
-        if self.pose == Pose::Emote && n == 0 {
+    pub fn set_tricks(&mut self, tricks: &[(&'static str, u32)]) {
+        self.tricks = tricks.to_vec();
+        // The same number may stand for something else now.
+        if self.pose == Pose::Emote {
             self.set(Pose::Idle, 2000);
         }
     }
 
-    pub fn frame_pixels<'a>(&self, pet: &'a Pet) -> &'a [u32] {
+    /// As big as on screen.
+    pub fn frame_pixels(&self, pet: &Pet) -> Vec<u32> {
         let a = self.anim(pet);
-        &a.frames[a.at(self.anim_ms).0].0.px
+        a.frames[a.at(self.anim_ms).0].0.enlarged(pet.scale).px
     }
 
     /// How long the platform can sleep before anything visible changes.
@@ -264,16 +314,35 @@ impl Brain {
     }
 
     fn next_pose(&mut self) {
-        let (pose, ms) = match (self.pose, self.rand(0, 10)) {
+        let roll = self.rand(0, 12);
+        let acts = match (self.pose, self.trick()) {
+            (Pose::Sleep, _) => self.act("Wake"),
+            // A good stretch.
+            (_, Some("Wake")) => self.act("DeepBreath"),
+            // It stumbles, but only this way: there is no art for the other one.
+            (Pose::WalkRight, _) if roll == 0 => self.act("HitGround"),
+            (Pose::Idle, _) if (2..5).contains(&roll) => self.any_trick(),
+            _ => false,
+        };
+        if acts {
+            return;
+        }
+        let (pose, ms) = match (self.pose, roll) {
             (Pose::Idle, 0 | 1) => (Pose::Sleep, self.rand(20_000, 60_000)),
-            (Pose::Idle, 2 | 3) if self.n_emotes > 0 => {
-                self.emote_idx = self.rand(0, self.n_emotes as u32) as usize;
-                (Pose::Emote, self.rand(1_500, 4_000))
-            }
             (Pose::Idle, n) => (if n % 2 == 0 { Pose::WalkLeft } else { Pose::WalkRight }, self.rand(4_000, 14_000)),
             _ => (Pose::Idle, self.rand(4_000, 12_000)),
         };
         self.set(pose, ms);
+    }
+
+    fn any_trick(&mut self) -> bool {
+        let can = |only: &[&str]| -> Vec<&'static str> {
+            self.tricks.iter().map(|t| t.0).filter(|t| !SPECIAL.contains(t) && (only.is_empty() || only.contains(t))).collect()
+        };
+        let (everyday, all) = (can(EVERYDAY), can(&[]));
+        let from = if !everyday.is_empty() && self.rand(0, 3) > 0 { everyday } else { all };
+        let pick = self.rand(0, from.len().max(1) as u32) as usize;
+        from.get(pick).is_some_and(|t| self.act(t))
     }
 
     fn set(&mut self, pose: Pose, ms: u32) {
@@ -289,10 +358,12 @@ impl Brain {
 mod tests {
     use super::*;
 
+    const HOP: &[(&str, u32)] = &[("Hop", 400)];
+
     #[test]
     fn an_hour_of_roaming_stays_on_screen_and_uses_every_pose() {
         let pet = crate::sprite::test_pet();
-        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, pet.emotes.len());
+        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, &pet.tricks);
         let (mut ms, mut ticks) = (0, 0);
         let (mut seen_core, mut seen_emote) = ([false; 4], false);
         while ms < 3_600_000 {
@@ -313,7 +384,7 @@ mod tests {
     fn walks_at_the_same_speed_however_long_the_waits_are() {
         let pet = crate::sprite::test_pet();
         for scale in [2.0, 3.0] {
-            let mut b = Brain::new("test", 42, scale, 8000.0, 1000.0, 0);
+            let mut b = Brain::new("test", 42, scale, 8000.0, 1000.0, &[]);
             b.set(Pose::WalkRight, 60_000);
             b.x = 0.0;
             let (mut ms, mut ticks) = (0, 0);
@@ -329,7 +400,7 @@ mod tests {
 
     #[test]
     fn runs_to_a_goal_and_stops_there() {
-        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, 1);
+        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, HOP);
         for (from, goal, end) in [(0.0, 500.0, 500.0), (700.0, -50.0, 0.0), (300.0, 300.0, 300.0)] {
             (b.x, b.goal) = (from, Some(goal));
             let ms = (0..).step_by(33).find(|_| { b.step(33, 800.0, 1000.0); b.goal.is_none() }).unwrap();
@@ -340,7 +411,7 @@ mod tests {
 
     #[test]
     fn stays_put_while_looked_at() {
-        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, 1);
+        let mut b = Brain::new("test", 42, 2.0, 800.0, 1000.0, HOP);
         b.set(Pose::WalkRight, 9000);
         b.stay();
         let x = b.x;
@@ -353,7 +424,7 @@ mod tests {
 
     #[test]
     fn pets_greet_once_when_they_meet() {
-        let new = || Brain::new("test", 7, 2.0, 800.0, 1000.0, 1);
+        let new = || Brain::new("test", 7, 2.0, 800.0, 1000.0, HOP);
         let (mut a, mut b) = (new(), new());
         assert!(!a.greet(&mut b, 0.0), "too soon after appearing");
         (a.meet_left, b.meet_left) = (0, 0);
@@ -363,9 +434,61 @@ mod tests {
         assert!(!a.greet(&mut b, 0.0));
     }
 
+    /// Everything a well-drawn pet can do.
+    const ALL: &[(&str, u32)] = &[
+        ("Attack", 500), ("Hurt", 200), ("Faint", 500), ("Eat", 466), ("Sit", 60_400), ("DeepBreath", 1033),
+        ("Wake", 700), ("HitGround", 566), ("Cringe", 166),
+    ];
+
+    #[test]
+    fn everything_happens_at_the_right_moment() {
+        let mut b = Brain::new("test", 42, 2.0, 8000.0, 1000.0, ALL);
+        let (mut last, mut seen) = ((Pose::Idle, None), std::collections::HashSet::new());
+        for _ in 0..200_000 {
+            b.step(100, 8000.0, 1000.0);
+            let now = (b.pose, b.trick());
+            if now != last {
+                match (last, now.1) {
+                    ((from, _), Some("Wake")) => assert_eq!(from, Pose::Sleep),
+                    ((from, _), Some("HitGround")) => assert_eq!(from, Pose::WalkRight),
+                    ((_, before), Some("DeepBreath")) => assert!(before == Some("Wake") || last.0 == Pose::Idle),
+                    _ => {}
+                }
+                assert!(last.0 != Pose::Sleep || now.1 == Some("Wake"));
+                seen.extend(now.1);
+                last = now;
+            }
+        }
+        // It never gets hurt or faints for no reason, and nobody woke it.
+        let mut seen: Vec<_> = seen.into_iter().collect();
+        seen.sort();
+        assert_eq!(seen, ["Attack", "DeepBreath", "Eat", "HitGround", "Sit", "Wake"]);
+    }
+
+    #[test]
+    fn a_fright_a_fall_and_a_party() {
+        let mut b = Brain::new("test", 7, 2.0, 800.0, 1000.0, ALL);
+        b.set(Pose::Sleep, 9000);
+        b.cheer();
+        assert_eq!(b.trick(), Some("Cringe"));
+        for (from, trick) in [(300.0, Some("HitGround")), (980.0, None)] {
+            b.set(Pose::Idle, 60_000);
+            (b.y, b.vy) = (from, 0.0);
+            while b.y < 1000.0 {
+                b.step(16, 800.0, 1000.0);
+            }
+            assert_eq!(b.trick(), trick);
+        }
+        for tricks in [&[("Hop", 400), ("Pose", 300)][..], HOP] {
+            let mut b = Brain::new("test", 7, 2.0, 800.0, 1000.0, tricks);
+            b.celebrate();
+            assert_eq!(b.trick(), tricks.last().map(|t| t.0));
+        }
+    }
+
     #[test]
     fn falls_back_to_the_floor_when_dropped() {
-        let mut b = Brain::new("test", 7, 2.0, 800.0, 1000.0, 0);
+        let mut b = Brain::new("test", 7, 2.0, 800.0, 1000.0, &[]);
         b.carry(16, 300.0, 200.0);
         assert_eq!((b.x, b.y), (300.0, 200.0));
         for _ in 0..300 {
@@ -376,7 +499,7 @@ mod tests {
 
     #[test]
     fn evolves_at_or_after_the_level() {
-        let mut b = Brain::new("Charmander", 1, 2.0, 800.0, 1000.0, 0);
+        let mut b = Brain::new("Charmander", 1, 2.0, 800.0, 1000.0, &[]);
         b.xp = 15 * 15 * 10 - 1;
         assert_eq!(b.gain_xp(1), Event::Evolve { level: 16, into: "Charmeleon" });
         assert_eq!(b.gain_xp(1), Event::None);
@@ -386,7 +509,7 @@ mod tests {
 
     #[test]
     fn follows_the_taskbar_and_lands_after_a_hop() {
-        let mut b = Brain::new("test", 1, 2.0, 800.0, 1078.0, 0);
+        let mut b = Brain::new("test", 1, 2.0, 800.0, 1078.0, &[]);
         let settle = |b: &mut Brain, floor: f32| (0..200).for_each(|_| { let _ = b.step(16, 800.0, floor); });
         settle(&mut b, 1020.0);
         assert_eq!(b.y, 1020.0);

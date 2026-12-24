@@ -2,14 +2,15 @@
 
 Tiny Pokémon that walk along your Windows taskbar, battle wild ones and grow with you while you work.
 
-![Lucario battles a wild Gengar above the taskbar, then catches it with a Pokéball](assets/battle.gif)
+![Lucario battles a wild Gengar above the taskbar with sparks and shadow flames, then catches it with a Pokéball. It is a shiny one.](assets/battle.gif)
 
 - **Wild Pokémon** walk in as shadows. Battle them, throw a Pokéball, and they join you.
 - **984 to collect**, from all nine generations. Some are shiny, some only come out at night.
 - **They grow**: levels, evolutions, and Mega Evolution from level 50.
 - **They find things**: evolution stones, better balls, berries and Rare Candies.
+- **They feel alive**: they nap, stretch, eat, trip and look at your mouse when it comes near.
 - **They stay out of the way**: no sounds, just a small message when one grows. They hide during full-screen
-  apps, and four pets take about 1% of one processor core.
+  apps, and four pets take about 1% of one processor core and 15 MB of memory.
 
 ## Install on Windows
 
@@ -32,6 +33,16 @@ XP are kept. To know about new versions, tagalong asks GitHub once a day; it sen
 > If you download the program yourself, Windows may say it does not know it, because it is not signed.
 > Choose **More info**, then **Run anyway**. GitHub builds every version after v0.7.0 from this code; check
 > yours with `gh attestation verify tagalong.exe --repo Sudhanshu-Bharti/tagalong`.
+
+## Everyday life
+
+What a pet does depends on its art. All of them walk, nap, hop and show their moves, and turn to your
+mouse when they have pictures from the side. About 200, such as Pikachu, Eevee and Charmander, have more:
+they stretch after a nap, eat, sit down, nod to each other, get a fright when you wake them, and
+fall over when you drop them.
+
+Hover over a pet to see its face. It changes with its mood: joyful after a win, dizzy after a loss,
+determined when a wild Pokémon is around.
 
 ## Pokédex
 

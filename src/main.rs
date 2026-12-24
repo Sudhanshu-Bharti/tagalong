@@ -5,6 +5,7 @@
 mod brain;
 #[cfg(windows)]
 mod dex;
+mod effects;
 mod fetch;
 mod items;
 mod pokedex;

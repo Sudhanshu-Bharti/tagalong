@@ -333,7 +333,9 @@ fn look_at(at: usize) {
             // Stand for about two seconds between tricks.
             let once: u32 = idle.frames.iter().map(|f| f.1).sum();
             let stand = || idle.frames.iter().cycle().take(idle.frames.len() * (2000 / once.max(1)).max(1) as usize).cloned();
-            let frames = [walk].iter().chain(&pet.emotes).flat_map(|trick| stand().chain(trick.frames.iter().cloned())).collect();
+            // Some tricks end in a position it stays in for a minute.
+            let short = |(f, ms): &(Frame, u32)| (f.clone(), (*ms).min(1500));
+            let frames = [walk].iter().chain(&pet.emotes).flat_map(|trick| stand().chain(trick.frames.iter().map(short))).collect();
             Anim { frames }
         });
         let action = match owned {
