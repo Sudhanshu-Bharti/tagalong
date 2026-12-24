@@ -68,7 +68,7 @@ const EAT_MS: u32 = 1200;
 impl App {
     /// `ms` have passed with the pets in sight. Lets a wild Pokémon turn up now and then.
     pub(super) fn look_for_wild(&mut self, ms: u32) {
-        if self.wild.is_some() || self.downloads.iter().any(|d| d == WILD) || unsafe { idle_ms() } > AWAY_MS {
+        if sprite::creative() || self.wild.is_some() || self.downloads.iter().any(|d| d == WILD) || unsafe { idle_ms() } > AWAY_MS {
             return;
         }
         self.next_wild = self.next_wild.saturating_sub(ms);
@@ -558,6 +558,9 @@ fn today() -> u32 {
 
 /// What is special about today. The legendary visit is over once one was beaten.
 pub fn event() -> Option<wild::Event> {
+    if sprite::creative() {
+        return None;
+    }
     let beaten = || sprite::read(LEGEND_FILE).trim() == today().to_string();
     wild::event(today()).filter(|e| *e != wild::Event::Legend || !beaten())
 }

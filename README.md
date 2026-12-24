@@ -9,6 +9,7 @@ Tiny Pokémon that walk along your Windows taskbar, battle wild ones and grow wi
 - **They grow**: levels, evolutions, and Mega Evolution from level 50.
 - **They find things**: evolution stones, better balls, berries and Rare Candies.
 - **They feel alive**: they nap, stretch, eat, trip and look at your mouse when it comes near.
+- **Or skip the game**: in creative mode, pick any Pokémon right away.
 - **They stay out of the way**: no sounds, just a small message when one grows. They hide during full-screen
   apps, and four pets take about 1% of one processor core and 15 MB of memory.
 
@@ -52,6 +53,17 @@ Tray icon → Pokédex… shows every Pokémon: yours in colour with their level
 Click one to see its types, weaknesses, stats and evolutions. The button below brings it out, sends it
 home, or tracks it: every second wild Pokémon is then the tracked one. Double-clicking does the same.
 Search by name or number, filter by type or region, and sort by level or newest.
+
+## Creative mode (Windows)
+
+![The Pokédex in creative mode, with every Pokémon in colour](assets/creative.png)
+
+Tray icon → **Creative mode**. Every Pokémon is then in the Pokédex in colour: double-click one, and it is
+downloaded and comes out. Up to 6 at once, and Mega forms by right-clicking a pet. There are no wild
+Pokémon, levels or items.
+
+Choose Creative mode again to go back to the game. Each mode has its own party, and your caught Pokémon, XP and bag
+stay as they were.
 
 ## Wild Pokémon (Windows)
 
@@ -112,7 +124,8 @@ macOS and Linux have a simple version: pets that walk along the bottom of the sc
 | Evolve at the right level | yes | no |
 | Choose pets | Pokédex or tray icon menu, up to 6 at once | right-click for the next one |
 | Send a pet home | right-click it | no |
-| Mega Evolve | right-click a pet at Lv. 50 | no |
+| Mega Evolve | right-click a pet at Lv. 50, or any time in creative mode | no |
+| Creative mode | tray icon menu | not needed: `tagalong fetch` gets any Pokémon |
 | Get new ones | catch them | `tagalong fetch <name>` |
 | Items and special days | yes | no |
 | Update from the menu | yes | no |

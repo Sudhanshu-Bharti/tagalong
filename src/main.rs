@@ -64,7 +64,10 @@ fn main() {
         }
         Some("help" | "--help" | "-h") => help(),
         _ => {
-            let names = if args.len() > 1 { args[1..].to_vec() } else { sprite::saved() };
+            let mut names: Vec<String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect();
+            if names.is_empty() {
+                names = sprite::saved();
+            }
             platform::run(&names);
         }
     }

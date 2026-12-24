@@ -111,6 +111,7 @@ const MENU_STARTUP: usize = 5;
 const MENU_MEGA: usize = 6;
 const MENU_UPDATE: usize = 7;
 const MENU_REPORT: usize = 8;
+const MENU_CREATIVE: usize = 9;
 const MENU_PETS: usize = 100;
 
 /// Before the name in the list of downloads: the rest of the art for a pet that is there already.
@@ -123,8 +124,11 @@ const FIRST_CHECK: u32 = 60_000;
 const NEXT_CHECK: u32 = 24 * 60 * 60_000;
 /// A newer version of this program, once one is found.
 static NEWER: Mutex<Option<Update>> = Mutex::new(None);
-/// The new version is in place: start it once this one has let go of everything.
+/// Start the program again, once this one has let go of everything: a new version or the other mode.
 static RESTART: AtomicBool = AtomicBool::new(false);
+/// Open the Pokédex after that.
+static THEN_DEX: AtomicBool = AtomicBool::new(false);
+const OPEN_DEX: &str = "--pokedex";
 
 /// Pet windows have this much spare width in pixels. Sliding the picture inside the window costs
 /// half as much as moving the window. It must stay narrower than any pet, so that most of the
@@ -214,6 +218,11 @@ pub fn run(names: &[String]) {
         }
         if app.party.is_empty() && app.add(FALLBACK).is_err() {
             if let Err(e) = crate::fetch::fetch(FALLBACK, None).and_then(|name| app.add(&name)) {
+                if sprite::creative() {
+                    // Without a pet there is no menu to leave it.
+                    let _ = sprite::set_creative(false, &[]);
+                    return alert(&format!("Creative mode could not start, so it is off again. Your pets are back the next time you start tagalong.\n\n{e}"));
+                }
                 return alert(&format!("No pets installed.\n\nRun: tagalong fetch pikachu\n\n{e}"));
             }
         }
@@ -222,6 +231,9 @@ pub fn run(names: &[String]) {
         add_tray(host);
         watch_taskbar();
         SetTimer(host, UPDATE_TIMER, FIRST_CHECK, None);
+        if std::env::args().any(|a| a == OPEN_DEX) {
+            dex::show(host);
+        }
 
         let mut msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -235,9 +247,9 @@ pub fn run(names: &[String]) {
     }
     if RESTART.load(Ordering::Relaxed)
         && let Ok(exe) = exe
-        && let Err(e) = std::process::Command::new(exe).spawn()
+        && let Err(e) = std::process::Command::new(exe).args(THEN_DEX.load(Ordering::Relaxed).then_some(OPEN_DEX)).spawn()
     {
-        alert(&format!("The update is installed, but could not be started: {e}"));
+        alert(&format!("tagalong could not start again by itself. Please start it yourself.\n\n{e}"));
     }
 }
 
@@ -451,6 +463,9 @@ impl App {
     }
 
     fn handle_event(&mut self, i: usize, event: Event) {
+        if sprite::creative() {
+            return;
+        }
         let w = &self.party[i];
         let (level, into) = match event {
             Event::None => return,
@@ -596,6 +611,12 @@ impl App {
                 Ok(_) => Some(Err(format!("The art for {name} could not be read."))),
             };
         }
+        if sprite::creative() {
+            return Some(match result {
+                Ok(_) => self.join(name),
+                Err(_) => Err(format!("{name} could not be downloaded. Check your internet connection.")),
+            });
+        }
         // No shiny art for the next form: it evolves into the normal colours.
         let usable = sprite::names().iter().any(|n| n == name);
         if let Some((pet, item, into)) = self.stone.take_if(|s| s.2 == name) {
@@ -631,6 +652,18 @@ impl App {
         self.send_home(name);
         self.save_party();
         Ok(format!("{name} went home."))
+    }
+
+    /// Creative mode: like `toggle`, but for any Pokémon. Downloads it first if needed.
+    pub fn pick(&mut self, name: &str) -> Result<String, String> {
+        if self.is_out(name) || sprite::names().iter().any(|n| n == name) {
+            return self.toggle(name);
+        }
+        if self.party.len() >= sprite::PARTY {
+            return Err(format!("{} are out already. Send one home first.", sprite::PARTY));
+        }
+        self.download(name, Some(false));
+        Ok(format!("Getting {name}\u{2026}"))
     }
 
     fn join(&mut self, name: &str) -> Result<String, String> {
@@ -1095,7 +1128,7 @@ pub fn pokeball_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
 
 /// `clicked` is the pet that was right-clicked, or null for the tray icon.
 unsafe fn tray_menu(host: HWND, clicked: HWND) {
-    let names = sprite::names();
+    let (names, creative) = (sprite::names(), sprite::creative());
     let (out, clicked, updating) = with_app(|a| {
         a.hide_card();
         a.save_xp();
@@ -1121,13 +1154,14 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
                 flags |= MF_GRAYED;
             }
             let star = if state::is_shiny(name) { "\u{2605} " } else { "" };
-            let label = format!("{star}{} Lv. {}", name.replace('&', "&&"), state::level(state::load_xp(name)));
+            let level = if creative { String::new() } else { format!(" Lv. {}", state::level(state::load_xp(name))) };
+            let label = format!("{star}{}{level}", name.replace('&', "&&"));
             AppendMenuW(root, flags, MENU_PETS + i, wide(&label).as_ptr());
         };
         if let Some((name, is_mega)) = &clicked {
             let mega = state::mega(name);
             if let Some(mega) = &mega {
-                let ready = state::level(state::load_xp(name)) >= state::MEGA_LEVEL;
+                let ready = creative || state::level(state::load_xp(name)) >= state::MEGA_LEVEL;
                 let action = if mega.is_primal() { "Primal Reversion" } else { "Mega Evolve" };
                 let label = match (is_mega, ready) {
                     (true, _) => "Change back".to_owned(),
@@ -1148,6 +1182,7 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
         let startup = starts_with_windows(RUN_KEY);
         AppendMenuW(root, MF_SEPARATOR, 0, null());
         AppendMenuW(root, MF_STRING, MENU_DEX, w!("Pok\u{00E9}dex\u{2026}"));
+        AppendMenuW(root, MF_STRING | if creative { MF_CHECKED } else { 0 }, MENU_CREATIVE, w!("Creative mode"));
         AppendMenuW(root, MF_STRING, MENU_FOLDER, w!("Open pets folder"));
         AppendMenuW(root, MF_STRING | if startup { MF_CHECKED } else { 0 }, MENU_STARTUP, w!("Start with Windows"));
         AppendMenuW(root, MF_STRING, MENU_REPORT, w!("Report a problem\u{2026}"));
@@ -1162,6 +1197,15 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
         match picked {
             0 => {}
             MENU_DEX => dex::show(host),
+            // Starting again is the simplest way to change every pet, the Pokédex and all timers at once.
+            MENU_CREATIVE => match sprite::set_creative(!creative, &out) {
+                Ok(()) => {
+                    THEN_DEX.store(!creative, Ordering::Relaxed);
+                    RESTART.store(true, Ordering::Relaxed);
+                    DestroyWindow(host);
+                }
+                Err(e) => alert(&format!("The mode could not be changed: {e}")),
+            },
             MENU_FOLDER => {
                 let dir = sprite::packs_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -1279,6 +1323,17 @@ unsafe fn draw_card(dc: HDC, dpi: i32, name: &str, title: &str, shiny: bool, xp:
     fill(0, 0, w, h, BACK);
     unsafe { draw_face(dc, face, dpi) };
     let star = if shiny { "\u{2605} " } else { "" };
+    if sprite::creative() {
+        write(&format!("{star}{title}"), right, 14, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
+        if let Some(species) = crate::wild::species(name) {
+            write(&species.types.replace('/', " / "), right, 40, 13, FW_NORMAL, accent, DT_LEFT);
+        }
+        if let Some(mega) = state::mega(name) {
+            let note = if title != name { "Right-click to change it back".to_owned() } else { format!("Right-click for {}", mega.title) };
+            write(&note, right, 64, 12, FW_NORMAL, TEXT, DT_LEFT);
+        }
+        return;
+    }
     write(&format!("{star}{title}"), right - s(62), 9, 16, FW_SEMIBOLD, TEXT, DT_LEFT);
     write(&format!("Lv. {}", state::level(xp)), right, 9, 16, FW_SEMIBOLD, accent, DT_RIGHT);
     fill(pad, s(39), right, s(45), PANEL);

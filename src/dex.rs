@@ -4,7 +4,7 @@
 use crate::{
     platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, event, fill, new_font, pokeball_icon, wide, with_app, write},
     items, pokedex,
-    sprite::{self, Anim, Frame, SILHOUETTES_ACROSS, THUMB},
+    sprite::{self, Anim, Frame, PICTURES_ACROSS, THUMB},
     state,
     wild::{self, Species},
 };
@@ -78,6 +78,7 @@ const PARTY_ROW: i32 = 58;
 const FOOTER: i32 = 30;
 const SIDE: i32 = 268;
 const HINT: &str = "Double-click a Pok\u{e9}mon to bring it out or track it.";
+const CREATIVE_HINT: &str = "Double-click any Pok\u{e9}mon to bring it out.";
 const CREDIT: &str = "Sprites: PMDCollab/SpriteCollab, CC BY-NC 4.0";
 
 // Places in `Dex::filter`. The first choice of each filter leaves everything in.
@@ -95,10 +96,12 @@ const REGIONS: [(&str, u32); 9] = [
 /// The choices in one of the filter menus.
 fn choices(filter: usize) -> Vec<&'static str> {
     match filter {
+        SHOW if sprite::creative() => vec!["All Pok\u{e9}mon", "Downloaded", "Not downloaded", "Shiny", "Can go Mega"],
+        SORT if sprite::creative() => vec!["By number", "By newest"],
         SHOW => vec!["All Pok\u{e9}mon", "Collected", "Not collected", "Shiny", "Can go Mega"],
         TYPE => ["Any type"].into_iter().chain(wild::types()).collect(),
         REGION => ["All regions"].into_iter().chain(REGIONS.iter().map(|r| r.0)).collect(),
-        _ => vec!["By number", "By level", "By newest"],
+        _ => vec!["By number", "By newest", "By level"],
     }
 }
 
@@ -125,16 +128,22 @@ impl Dex {
         self.species.get((self.all[at].0 as usize).checked_sub(1)?)
     }
 
+    /// How one looks that is not collected: a silhouette, unless there is nothing to collect.
+    fn hidden(&self, at: usize) -> impl Iterator<Item = u32> + '_ {
+        let color = sprite::creative();
+        stored(&self.shapes, self.all[at].0).map(move |p| if p == 0 || color { p } else { 0xff5c_646e })
+    }
+
     /// Draw a small picture of a Pokémon, or its silhouette if it is not collected.
     fn picture(&mut self, at: usize, px: &mut [u32], size: (i32, i32), corner: (i32, i32), zoom: i32) {
-        let (id, name) = &self.all[at];
+        let name = &self.all[at].1;
         if self.own.contains_key(name) {
             let art = self.pictures.entry(name.clone()).or_insert_with(|| sprite::thumb(&sprite::packs_dir().join(name)).ok());
             if let Some(f) = art {
                 stamp(px, size, corner, zoom, THUMB, f.px.iter().copied());
             }
         } else if self.has_shape[at] {
-            stamp(px, size, corner, zoom, THUMB, shadow(&self.shapes, *id));
+            stamp(px, size, corner, zoom, THUMB, self.hidden(at));
         }
     }
 }
@@ -197,15 +206,18 @@ pub fn show(host: HWND) {
         let grid = child(w!("tagalong_grid"), w!("Pok\u{e9}mon"), WS_VSCROLL, 0);
         let action = child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_ACTION);
         let bag = child(w!("BUTTON"), w!(""), BS_OWNERDRAW as u32, ID_BAG);
+        if sprite::creative() {
+            ShowWindow(bag, SW_HIDE);
+        }
         SetWindowTheme(grid, w!("DarkMode_Explorer"), null());
 
-        let shapes = sprite::silhouettes();
+        let shapes = sprite::pictures();
         let mut all: Vec<(u32, String)> = sprite::names().into_iter()
             .filter(|n| pokedex::lookup(n).is_none_or(|p| p.1 != *n))
             .map(|n| (0, n))
             .collect();
         all.extend(pokedex::search(""));
-        let has_shape = all.iter().map(|(id, _)| *id > 0 && shape(&shapes, *id).any(|solid| solid)).collect();
+        let has_shape = all.iter().map(|(id, _)| *id > 0 && stored(&shapes, *id).any(|p| p != 0)).collect();
         DEX.set(Some(Dex {
             hwnd, grid, edit, buttons, action, bag,
             font: null_mut(),
@@ -221,7 +233,7 @@ pub fn show(host: HWND) {
             started: Instant::now(),
             links: Vec::new(),
             scroll: 0,
-            note: event().map_or(HINT.to_owned(), |e| e.news()),
+            note: if sprite::creative() { CREATIVE_HINT.to_owned() } else { event().map_or(HINT.to_owned(), |e| e.news()) },
             tracked: None,
         }));
         use_font(dpi);
@@ -295,8 +307,8 @@ fn search() {
         let (all, own) = (&d.all, &d.own);
         let of = |i: &usize| own.get(&all[*i].1);
         match d.filter[SORT] {
-            1 => d.list.sort_by_key(|i| Reverse(of(i).map(|o| o.xp))),
-            2 => d.list.sort_by_key(|i| Reverse(of(i).map(|o| o.since))),
+            1 => d.list.sort_by_key(|i| Reverse(of(i).map(|o| o.since))),
+            2 => d.list.sort_by_key(|i| Reverse(of(i).map(|o| o.xp))),
             _ => {}
         }
     });
@@ -341,6 +353,7 @@ fn look_at(at: usize) {
         let action = match owned {
             true if d.out.contains(name) => "Send home",
             true => "Bring out",
+            _ if sprite::creative() && d.has_shape[at] => "Bring out",
             _ if d.tracked.as_ref() == Some(name) => "Stop tracking",
             _ if d.has_shape[at] => "Track",
             _ => "No sprite yet",
@@ -436,7 +449,8 @@ unsafe fn layout() {
             MoveWindow(button, s(262 + 122 * i as i32), s(12), s(114), s(32), TRUE);
         }
         MoveWindow(grid, 0, top, (w - s(SIDE)).max(0), (bottom - top).max(0), TRUE);
-        MoveWindow(action, w - s(SIDE - 14), bottom - s(44), s(SIDE - 28 - 100), s(34), TRUE);
+        let beside = if sprite::creative() { 0 } else { 100 };
+        MoveWindow(action, w - s(SIDE - 14), bottom - s(44), s(SIDE - 28 - beside), s(34), TRUE);
         MoveWindow(bag, w - s(14 + 94), bottom - s(44), s(94), s(34), TRUE);
     }
     scroll_by(0);
@@ -449,7 +463,10 @@ fn activate() {
         let night = d.species(d.shown).is_some_and(|s| s.only_at_night());
         (name.clone(), d.own.contains_key(&name), d.has_shape[d.shown], night)
     }) else { return };
-    let text = if owned {
+    let text = if sprite::creative() && (owned || has_shape) {
+        let Some(Ok(text) | Err(text)) = with_app(|a| a.pick(&name)) else { return };
+        text
+    } else if owned {
         let Some(Ok(text) | Err(text)) = with_app(|a| a.toggle(&name)) else { return };
         text
     } else if with_dex(|d| d.tracked.as_ref() == Some(&name)) == Some(true) {
@@ -753,7 +770,7 @@ unsafe fn draw_art(dc: HDC, d: &Dex, r: RECT, dpi: i32) {
             let above = stand.px.iter().position(|p| *p != 0).unwrap_or(0) / stand.w;
             place(f.w, f.h, (stand.h - above) * 5 / 4, &mut f.px.iter().copied());
         } else if d.has_shape[d.shown] {
-            place(THUMB, THUMB, THUMB, &mut shadow(&d.shapes, d.all[d.shown].0));
+            place(THUMB, THUMB, THUMB, &mut d.hidden(d.shown));
         }
         BitBlt(dc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
         DeleteDC(mem);
@@ -788,8 +805,12 @@ unsafe fn draw_frame(dc: HDC, px: &mut [u32], d: &mut Dex, w: i32, h: i32, dpi: 
             pictures.push((at, r.left + s(2), r.bottom - s(4) - THUMB as i32 * small));
             let text = r.left + s(4) + THUMB as i32 * small;
             write(dc, name, rect(text, r.top + s(7), r.right - s(2), r.top + s(25)), s(11), FW_SEMIBOLD, TEXT, DT_LEFT);
-            let level = d.own.get(name).map_or(1, |o| state::level(o.xp));
-            write(dc, &format!("Lv. {level}"), rect(text, r.top + s(25), r.right - s(2), r.top + s(41)), s(11), FW_NORMAL, DIM, DT_LEFT);
+            let below = if sprite::creative() {
+                d.species(at).map_or("", |s| s.types).to_owned()
+            } else {
+                format!("Lv. {}", d.own.get(name).map_or(1, |o| state::level(o.xp)))
+            };
+            write(dc, &below, rect(text, r.top + s(25), r.right - s(2), r.top + s(41)), s(11), FW_NORMAL, DIM, DT_LEFT);
             d.links.push((r, at));
         }
         let region = d.filter[REGION];
@@ -798,7 +819,8 @@ unsafe fn draw_frame(dc: HDC, px: &mut [u32], d: &mut Dex, w: i32, h: i32, dpi: 
         let all = of_region().filter(|((_, name), shape)| **shape || d.own.contains_key(name)).count();
         let place = if region > 0 { REGIONS[region - 1].0 } else { "collected" };
         let right = |top, bottom| rect(w - s(14 + 144), s(HEADER + top), w - s(14), s(HEADER + bottom));
-        write(dc, &format!("{got} / {all} {place}"), right(4, 26), s(15), FW_SEMIBOLD, ACCENT, DT_RIGHT);
+        let score = if sprite::creative() { "Creative mode".to_owned() } else { format!("{got} / {all} {place}") };
+        write(dc, &score, right(4, 26), s(15), FW_SEMIBOLD, ACCENT, DT_RIGHT);
         if let Some(at) = d.tracked.as_ref().and_then(|name| d.all.iter().position(|(_, n)| n == name)) {
             write(dc, &format!("Tracking {}", d.all[at].1), right(26, 44), s(12), FW_NORMAL, TEXT, DT_RIGHT);
             d.links.push((right(26, 44), at));
@@ -853,7 +875,7 @@ unsafe fn draw_panel(dc: HDC, d: &mut Dex, pictures: &mut Vec<(usize, i32, i32)>
         if let Some(species) = species && let Some(r) = part(24) {
             species.types.split('/').enumerate().for_each(|(i, t)| chip(&r, i, r.top + s(2), t));
         }
-        if let Some(r) = part(38) {
+        if !sprite::creative() && let Some(r) = part(38) {
             let (one, two) = (RECT { bottom: r.top + s(20), ..r }, RECT { top: r.top + s(18), ..r });
             match (own, species) {
                 (Some(o), _) => {
@@ -914,7 +936,7 @@ unsafe fn draw_panel(dc: HDC, d: &mut Dex, pictures: &mut Vec<(usize, i32, i32)>
         }
         if let Some(mega) = mega && let Some(r) = part(18) {
             let done = d.own.get(&name).is_some_and(|o| o.mega);
-            let ready = d.own.get(&name).is_some_and(|o| state::level(o.xp) >= state::MEGA_LEVEL);
+            let ready = sprite::creative() || d.own.get(&name).is_some_and(|o| state::level(o.xp) >= state::MEGA_LEVEL);
             let text = if ready { format!("{}: right-click it on the taskbar", mega.title) } else { format!("{} from Lv. {}", mega.title, state::MEGA_LEVEL) };
             write(dc, &text, r, s(12), FW_NORMAL, if done { ACCENT } else { DIM }, DT_LEFT);
         }
@@ -976,7 +998,9 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, focused: bool, w: i32,
         let (id, name) = &d.all[*at];
         let own = d.own.get(name);
         let line = |top, bottom| RECT { left: r.left + s(4), top: r.bottom - s(top), right: r.right - s(4), bottom: r.bottom - s(bottom) };
+        let lit = own.is_some() || sprite::creative() && d.has_shape[*at];
         let below = match own {
+            Some(o) if sprite::creative() => format!("{}#{id:04}", if o.shiny { "\u{2605} " } else { "" }),
             Some(o) => format!("{}Lv. {}", if o.shiny { "\u{2605} " } else { "" }, state::level(o.xp)),
             None if d.tracked.as_ref() == Some(name) => "Tracking".to_owned(),
             None if d.has_shape[*at] => format!("#{id:04}"),
@@ -988,22 +1012,17 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, focused: bool, w: i32,
                 let color = if own.is_some_and(|o| o.mega) { ACCENT } else { DIM };
                 write(dc, if mega.is_primal() { "Primal" } else { "Mega" }, corner, s(10), FW_SEMIBOLD, color, DT_RIGHT);
             }
-            write(dc, name, line(39, 23), s(12), if own.is_some() { FW_SEMIBOLD } else { FW_NORMAL }, if own.is_some() { TEXT } else { DIM }, DT_CENTER);
+            write(dc, name, line(39, 23), s(12), if own.is_some() { FW_SEMIBOLD } else { FW_NORMAL }, if lit { TEXT } else { DIM }, DT_CENTER);
             write(dc, &below, line(23, 8), s(11), FW_NORMAL, if own.is_some_and(|o| o.shiny) || d.tracked.as_ref() == Some(name) { ACCENT } else { DIM }, DT_CENTER);
         }
     }
 }
 
-/// The pixels of one tile in the silhouette sheet.
-fn shape(shapes: &Frame, id: u32) -> impl Iterator<Item = bool> + '_ {
+/// The pixels of one Pokémon in the built-in sheet.
+fn stored(shapes: &Frame, id: u32) -> impl Iterator<Item = u32> + '_ {
     let at = id as usize - 1;
-    let (left, top) = (at % SILHOUETTES_ACROSS * THUMB, at / SILHOUETTES_ACROSS * THUMB);
-    (0..THUMB * THUMB).map(move |i| shapes.px[(top + i / THUMB) * shapes.w + left + i % THUMB] & 1 != 0)
-}
-
-/// How one that is not collected looks.
-fn shadow(shapes: &Frame, id: u32) -> impl Iterator<Item = u32> + '_ {
-    shape(shapes, id).map(|solid| if solid { 0xff5c_646e } else { 0 })
+    let (left, top) = (at % PICTURES_ACROSS * THUMB, at / PICTURES_ACROSS * THUMB);
+    (0..THUMB * THUMB).map(move |i| shapes.px[(top + i / THUMB) * shapes.w + left + i % THUMB])
 }
 
 /// Draw a picture `across` pixels wide enlarged, over what is already there. Parts outside are skipped.
@@ -1053,9 +1072,11 @@ mod tests {
     }
 
     #[test]
-    fn pikachu_has_a_silhouette_and_newer_ones_may_not() {
-        let shapes = sprite::silhouettes();
-        assert!(shape(&shapes, 25).any(|s| s) && !shape(&shapes, 25).all(|s| s));
-        assert_eq!(shape(&shapes, 1025).count(), THUMB * THUMB);
+    fn pikachu_is_yellow_in_the_built_in_sheet() {
+        let shapes = sprite::pictures();
+        let solid: Vec<u32> = stored(&shapes, 25).filter(|p| *p != 0).collect();
+        let yellow = solid.iter().filter(|p| **p >> 16 & 255 > 200 && **p >> 8 & 255 > 150 && **p & 255 < 120).count();
+        assert!(yellow * 3 > solid.len() && solid.len() < THUMB * THUMB);
+        assert_eq!(stored(&shapes, 1025).count(), THUMB * THUMB);
     }
 }

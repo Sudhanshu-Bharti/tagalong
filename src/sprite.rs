@@ -3,7 +3,7 @@
 //! A pack is a folder in `~/.tagalong/pets` holding `AnimData.xml` and one `<Name>-Anim.png` sheet
 //! per animation: frames run across, facing directions run down.
 
-use std::{fs, io::BufReader, path::{Path, PathBuf}};
+use std::{fs, io::BufReader, path::{Path, PathBuf}, sync::LazyLock};
 
 /// Premultiplied 0xAARRGGBB pixels.
 #[derive(Clone, PartialEq, Debug)]
@@ -168,8 +168,57 @@ fn bounds(anim: &Anim) -> Bounds {
     b
 }
 
-fn home() -> PathBuf {
+fn base() -> PathBuf {
     std::env::home_dir().unwrap_or_default().join(".tagalong")
+}
+
+/// Where creative mode keeps its own pets and party, apart from those of the game.
+fn creative_dir() -> PathBuf {
+    base().join("creative")
+}
+
+fn home() -> PathBuf {
+    if creative() { creative_dir() } else { base() }
+}
+
+/// In creative mode there is no game: any Pokémon can come out, without catching it. The mode never
+/// changes while the program runs.
+pub fn creative() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| creative_dir().join("on").is_file());
+    *ON
+}
+
+/// Choose the mode for the next start. Creative mode begins with the pets that are out now.
+pub fn set_creative(on: bool, out: &[String]) -> std::io::Result<()> {
+    switch(&base(), on, out)
+}
+
+fn switch(base: &Path, on: bool, out: &[String]) -> std::io::Result<()> {
+    let dir = base.join("creative");
+    if !on {
+        return fs::remove_file(dir.join("on"));
+    }
+    fs::create_dir_all(dir.join("pets"))?;
+    if !dir.join("current").is_file() {
+        for name in out {
+            let to = dir.join("pets").join(name);
+            if !to.is_dir() {
+                copy_dir(&base.join("pets").join(name), &to)?;
+            }
+        }
+        fs::write(dir.join("current"), out.join("\n"))?;
+    }
+    fs::write(dir.join("on"), "")
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let from = entry?.path();
+        let to = to.join(from.file_name().unwrap_or_default());
+        if from.is_dir() { copy_dir(&from, &to)? } else { fs::copy(&from, &to).map(drop)? }
+    }
+    Ok(())
 }
 
 pub fn packs_dir() -> PathBuf {
@@ -350,11 +399,11 @@ pub fn thumb(dir: &Path) -> Result<Frame, String> {
     Ok(out)
 }
 
-/// The shape of every Pokémon by Pokédex number, starting at 1, in rows of 32. White is the Pokémon;
-/// an empty tile means SpriteCollab has no sprite yet. Made by `make_silhouettes` below.
-pub const SILHOUETTES_ACROSS: usize = 32;
-pub fn silhouettes() -> Frame {
-    decode_png(std::io::Cursor::new(include_bytes!("silhouettes.png"))).expect("built in")
+/// Every Pokémon by Pokédex number, starting at 1, in rows of 32. An empty tile means SpriteCollab
+/// has no sprite yet. Made by `make_pictures` below.
+pub const PICTURES_ACROSS: usize = 32;
+pub fn pictures() -> Frame {
+    decode_png(std::io::Cursor::new(include_bytes!("pictures.png"))).expect("built in")
 }
 
 fn load_pack(dir: &Path) -> Result<RawPet, String> {
@@ -471,37 +520,61 @@ mod tests {
     use super::*;
 
     /// Run with a SpriteCollab checkout after it gains new Pokémon:
-    /// `SPRITES=<checkout>/sprite cargo test make_silhouettes -- --ignored --nocapture`
+    /// `SPRITES=<checkout>/sprite cargo test make_pictures -- --ignored --nocapture`
+    /// Then reduce it to 256 colours without dithering, which looks the same at half the size.
     #[test]
     #[ignore]
-    fn make_silhouettes() {
+    fn make_pictures() {
         let sprites = PathBuf::from(std::env::var("SPRITES").unwrap());
         let count = crate::pokedex::search("").len();
-        let (w, h) = (SILHOUETTES_ACROSS * THUMB, count.div_ceil(SILHOUETTES_ACROSS) * THUMB);
-        let mut bits = vec![0u8; w / 8 * h];
+        let (w, h) = (PICTURES_ACROSS * THUMB, count.div_ceil(PICTURES_ACROSS) * THUMB);
+        let mut data = vec![0u8; w * h * 4];
         for id in 1..=count {
             let art = match thumb(&sprites.join(format!("{id:04}"))) {
                 Ok(art) => art,
                 Err(e) => { println!("{id}: {e}"); continue; }
             };
-            for (i, _) in art.px.iter().enumerate().filter(|(_, p)| *p >> 24 >= 128) {
-                let x = (id - 1) % SILHOUETTES_ACROSS * THUMB + i % THUMB;
-                let y = (id - 1) / SILHOUETTES_ACROSS * THUMB + i / THUMB;
-                bits[y * (w / 8) + x / 8] |= 0x80 >> (x % 8);
+            for (i, p) in art.px.iter().enumerate().filter(|(_, p)| *p >> 24 >= 128) {
+                let x = (id - 1) % PICTURES_ACROSS * THUMB + i % THUMB;
+                let y = (id - 1) / PICTURES_ACROSS * THUMB + i / THUMB;
+                data[(y * w + x) * 4..][..4].copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]);
             }
         }
-        let mut enc = png::Encoder::new(fs::File::create("src/silhouettes.png").unwrap(), w as u32, h as u32);
-        enc.set_color(png::ColorType::Grayscale);
-        enc.set_depth(png::BitDepth::One);
+        let mut enc = png::Encoder::new(fs::File::create("src/pictures.png").unwrap(), w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
         enc.set_compression(png::Compression::High);
-        enc.write_header().unwrap().write_image_data(&bits).unwrap();
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
     }
 
     #[test]
-    fn silhouettes_cover_the_whole_pokedex() {
-        let (all, count) = (silhouettes(), crate::pokedex::search("").len());
-        assert_eq!((all.w, all.h), (SILHOUETTES_ACROSS * THUMB, count.div_ceil(SILHOUETTES_ACROSS) * THUMB));
-        assert!(all.px.iter().any(|p| *p == 0xffff_ffff) && all.px.iter().any(|p| *p == 0xff00_0000));
+    fn creative_mode_leaves_the_game_alone() {
+        let base = std::env::temp_dir().join(format!("tagalong-creative-{}", std::process::id()));
+        let mew = base.join("pets/Mew");
+        fs::create_dir_all(mew.join("faces")).unwrap();
+        fs::write(mew.join("xp"), "777").unwrap();
+        fs::write(mew.join("faces/Normal.png"), "x").unwrap();
+        fs::write(base.join("current"), "Mew").unwrap();
+        let on = base.join("creative/on");
+
+        switch(&base, true, &["Mew".to_owned()]).unwrap();
+        assert!(on.is_file() && base.join("creative/pets/Mew/faces/Normal.png").is_file());
+        // Its own party is still there the next time.
+        fs::write(base.join("creative/current"), "Lugia").unwrap();
+        switch(&base, false, &[]).unwrap();
+        assert!(!on.is_file());
+        switch(&base, true, &["Mew".to_owned()]).unwrap();
+        assert_eq!(fs::read_to_string(base.join("creative/current")).unwrap(), "Lugia");
+
+        assert_eq!(fs::read_to_string(base.join("current")).unwrap(), "Mew");
+        assert_eq!(fs::read_to_string(mew.join("xp")).unwrap(), "777");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn pictures_cover_the_whole_pokedex() {
+        let (all, count) = (pictures(), crate::pokedex::search("").len());
+        assert_eq!((all.w, all.h), (PICTURES_ACROSS * THUMB, count.div_ceil(PICTURES_ACROSS) * THUMB));
+        assert!(all.px.iter().all(|p| *p == 0 || p >> 24 == 255));
     }
 
     /// An 8-direction walk where each row is one flat colour, plus an Idle that copies it.
