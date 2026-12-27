@@ -532,7 +532,8 @@ pub(super) unsafe fn wild_menu(host: HWND) {
     }
 }
 
-unsafe fn idle_ms() -> u32 {
+/// How long nobody has touched the mouse or keyboard.
+pub(super) unsafe fn idle_ms() -> u32 {
     let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     unsafe {
         if GetLastInputInfo(&mut last) == 0 { 0 } else { GetTickCount().wrapping_sub(last.dwTime) }

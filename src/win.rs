@@ -8,7 +8,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
+        System::{Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode}, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
         UI::{Accessibility::*, HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::PCWSTR,
@@ -122,10 +122,18 @@ const UPDATE: &str = "!";
 const UPDATE_TIMER: usize = 1;
 const FIRST_CHECK: u32 = 60_000;
 const NEXT_CHECK: u32 = 24 * 60 * 60_000;
+/// Updates by itself after nobody has used the computer for this long.
+const UPDATE_IDLE: u32 = 5 * 60_000;
+/// A new version that crashes this soon after the start is taken back.
+const TRIAL: Duration = Duration::from_secs(8);
+/// It may still update by itself. Once a try fails, the next one is after the next check.
+static UPDATE_ALONE: AtomicBool = AtomicBool::new(true);
 /// A newer version of this program, once one is found.
 static NEWER: Mutex<Option<Update>> = Mutex::new(None);
 /// Start the program again, once this one has let go of everything: a new version or the other mode.
 static RESTART: AtomicBool = AtomicBool::new(false);
+/// That is for a new version.
+static UPDATED: AtomicBool = AtomicBool::new(false);
 /// Open the Pokédex after that.
 static THEN_DEX: AtomicBool = AtomicBool::new(false);
 const OPEN_DEX: &str = "--pokedex";
@@ -251,10 +259,29 @@ pub fn run(names: &[String]) {
     }
     if RESTART.load(Ordering::Relaxed)
         && let Ok(exe) = exe
-        && let Err(e) = std::process::Command::new(exe).args(THEN_DEX.load(Ordering::Relaxed).then_some(OPEN_DEX)).spawn()
+        && let Err(e) = start_again(&exe)
     {
         alert(&format!("tagalong could not start again by itself. Please start it yourself.\n\n{e}"));
     }
+}
+
+fn start_again(exe: &std::path::Path) -> std::io::Result<()> {
+    let start = || std::process::Command::new(exe).args(THEN_DEX.load(Ordering::Relaxed).then_some(OPEN_DEX)).spawn();
+    if !UPDATED.load(Ordering::Relaxed) {
+        return start().map(drop);
+    }
+    // Nobody may be there to notice that a new version does not work, or to close an error message of Windows.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let works = start().is_ok_and(|mut new| {
+        std::thread::sleep(TRIAL);
+        !matches!(new.try_wait(), Ok(Some(end)) if !end.success())
+    });
+    if works {
+        return Ok(());
+    }
+    NEWER.lock().unwrap().iter().for_each(update::mark_bad);
+    update::undo(exe)?;
+    start().map(drop)
 }
 
 pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -285,6 +312,7 @@ impl App {
                         ShowWindow(w.hwnd, if busy { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     }
                 }
+                self.update_alone();
                 if !busy {
                     // Not counting time the computer was asleep.
                     self.look_for_wild(since.min(2000));
@@ -548,13 +576,24 @@ impl App {
         Some(format!("{name} could not evolve just now. You still have the {item}."))
     }
 
-    /// Get the newer version and put it in place.
-    fn install_update(&mut self) {
+    /// Get the newer version and put it in place. If `alone`, nobody asked for it, so an error stays empty.
+    fn install_update(&mut self, alone: bool) {
         if let Some(update) = NEWER.lock().unwrap().clone() {
             self.start_download(UPDATE, move || {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                update::install(&update, &exe).map(|_| String::new())
+                let exe = std::env::current_exe().map_err(|e| e.to_string());
+                let result = exe.and_then(|exe| update::install(&update, &exe));
+                result.map(|_| String::new()).map_err(|e| if alone { String::new() } else { e })
             });
+        }
+    }
+
+    /// Update when nobody is looking and nothing is going on that a restart would end.
+    fn update_alone(&mut self) {
+        let quiet = self.wild.is_none() && self.downloads.is_empty() && dex::window().is_null()
+            && self.party.iter().all(|w| w.mega_until.is_none() && w.evolving.is_none() && w.grab.is_none())
+            && unsafe { encounter::idle_ms() } > UPDATE_IDLE;
+        if quiet && NEWER.lock().unwrap().as_ref().is_some_and(|u| !update::is_bad(u)) && UPDATE_ALONE.swap(false, Ordering::Relaxed) {
+            self.install_update(true);
         }
     }
 
@@ -989,9 +1028,11 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                         with_app(|a| a.downloads.retain(|d| d != UPDATE));
                         match result {
                             Ok(_) => {
+                                UPDATED.store(true, Ordering::Relaxed);
                                 RESTART.store(true, Ordering::Relaxed);
                                 DestroyWindow(hwnd);
                             }
+                            Err(e) if e.is_empty() => {}
                             Err(e) => alert(&format!("The update did not work. {e}\n\nYou can also get it from github.com/Sudhanshu-Bharti/tagalong")),
                         }
                         continue;
@@ -1011,6 +1052,7 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     std::env::current_exe().iter().for_each(|exe| update::clean_up(exe));
                     if let Ok(Some(update)) = update::check() {
                         *NEWER.lock().unwrap() = Some(update);
+                        UPDATE_ALONE.store(true, Ordering::Relaxed);
                     }
                 });
             }
@@ -1220,7 +1262,7 @@ unsafe fn tray_menu(host: HWND, clicked: HWND) {
                     alert("Windows did not allow changing this setting.");
                 }
             }
-            MENU_UPDATE => { with_app(|a| a.install_update()); }
+            MENU_UPDATE => { with_app(|a| a.install_update(false)); }
             MENU_REPORT => { ShellExecuteW(host, w!("open"), wide(&update::report_url()).as_ptr(), null(), null(), SW_SHOWNORMAL); }
             MENU_QUIT => { DestroyWindow(host); }
             MENU_HOME => toggle(&clicked.unwrap_or_default().0),

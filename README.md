@@ -28,9 +28,10 @@ needed.
 
 Pikachu comes out first. Everything else is in the Pokéball icon next to the clock.
 
-**Updates:** when there is a newer version, the tray icon menu has "Update to …" at the top. Click it, and
-tagalong restarts as the new version. v0.8.0 and older do not have this yet: run the line above again instead. Either way, your pets and
-XP are kept. To know about new versions, tagalong asks GitHub once a day; it sends nothing about you or your pets.
+**Updates:** from v0.13.0 on, tagalong updates by itself. It asks GitHub for a new version once a day, and installs it once
+you have been away from the computer for five minutes. If the new version does not start, the old one comes back.
+To get it sooner, click "Update to …" at the top of the tray icon menu. v0.9.0 to v0.12.0 only have that
+menu entry; for older ones, run the line above again. Your pets and XP are always kept, and nothing about you or your pets is sent.
 
 > If you download the program yourself, Windows may say it does not know it, because it is not signed.
 > Choose **More info**, then **Run anyway**. GitHub builds every version after v0.7.0 from this code; check

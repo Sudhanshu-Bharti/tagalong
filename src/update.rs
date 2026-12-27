@@ -1,9 +1,11 @@
 //! Newer versions, from the releases on GitHub.
 
-use crate::fetch;
+use crate::{fetch, sprite};
 use std::{fs, path::{Path, PathBuf}};
 
 const REPO: &str = "Sudhanshu-Bharti/tagalong";
+/// The file with the version that did not start.
+const SKIP: &str = "bad-update";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Update {
@@ -55,6 +57,20 @@ fn replace(exe: &Path, data: &[u8]) -> std::io::Result<()> {
     fs::rename(&new, exe).inspect_err(|_| { let _ = fs::rename(&old, exe); })
 }
 
+/// Go back to the version before the update.
+pub fn undo(exe: &Path) -> std::io::Result<()> {
+    fs::rename(old(exe), exe)
+}
+
+/// Do not install this version by itself again.
+pub fn mark_bad(update: &Update) {
+    sprite::write(SKIP, &update.tag);
+}
+
+pub fn is_bad(update: &Update) -> bool {
+    sprite::read(SKIP) == update.tag
+}
+
 /// Where the version before an update is, until `clean_up`.
 fn old(exe: &Path) -> PathBuf {
     exe.with_extension("old")
@@ -91,6 +107,9 @@ mod tests {
         replace(&exe, b"two").unwrap();
         replace(&exe, b"three").unwrap();
         assert_eq!((fs::read(&exe).unwrap(), fs::read(old(&exe)).unwrap()), (b"three".to_vec(), b"two".to_vec()));
+        undo(&exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"two");
+        replace(&exe, b"four").unwrap();
         clean_up(&exe);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
