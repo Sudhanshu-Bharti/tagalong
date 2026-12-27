@@ -184,7 +184,8 @@ fn home() -> PathBuf {
 /// In creative mode there is no game: any Pokémon can come out, without catching it. The mode never
 /// changes while the program runs.
 pub fn creative() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| creative_dir().join("on").is_file());
+    // Tests must not depend on the mode of whoever runs them.
+    static ON: LazyLock<bool> = LazyLock::new(|| cfg!(not(test)) && creative_dir().join("on").is_file());
     *ON
 }
 
@@ -223,6 +224,38 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 pub fn packs_dir() -> PathBuf {
     home().join("pets")
+}
+
+/// A present for everyone: the round Pikachu of the first games. It never evolves.
+pub const CLASSIC: &str = "Classic Pikachu";
+
+macro_rules! classic {
+    ($($file:literal,)*) => { [$(($file, include_bytes!(concat!("classic/", $file)).as_slice())),*] };
+}
+
+/// The drawings of Pokémon Crystal, Gold and Silver, and faces from Pokémon Yellow. Rows that never show are empty.
+const CLASSIC_ART: &[(&str, &[u8])] = &classic![
+    "AnimData.xml", "Appeal-Anim.png", "Attack-Anim.png", "Charge-Anim.png", "Cringe-Anim.png",
+    "Dance-Anim.png", "DeepBreath-Anim.png", "Eat-Anim.png", "Faint-Anim.png", "HitGround-Anim.png",
+    "Hop-Anim.png", "Hurt-Anim.png", "Idle-Anim.png", "Nod-Anim.png", "Pose-Anim.png", "Rotate-Anim.png",
+    "Shoot-Anim.png", "Sit-Anim.png", "Sleep-Anim.png", "Wake-Anim.png", "Walk-Anim.png",
+    "faces/Determined.png", "faces/Dizzy.png", "faces/Happy.png", "faces/Inspired.png", "faces/Joyous.png",
+    "faces/Normal.png", "faces/Pain.png", "faces/Sigh.png", "faces/Surprised.png",
+];
+
+/// Put Classic Pikachu with the other pets. True if it was not there yet.
+pub fn give_classic() -> bool {
+    unpack_classic(&packs_dir().join(CLASSIC)).unwrap_or(false)
+}
+
+fn unpack_classic(dir: &Path) -> std::io::Result<bool> {
+    if dir.join("AnimData.xml").is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(dir.join("faces"))?;
+    // AnimData.xml comes last, because a folder counts as a pet once that is there.
+    CLASSIC_ART.iter().rev().try_for_each(|(file, data)| fs::write(dir.join(file), data))?;
+    Ok(true)
 }
 
 /// Holds the sheets of a pet's Mega form.
@@ -518,6 +551,23 @@ fn decode_png(data: impl std::io::BufRead + std::io::Seek) -> Result<Frame, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_pikachu_is_complete_and_given_once() {
+        let dir = std::env::temp_dir().join(format!("tagalong-classic-{}", std::process::id()));
+        assert!(unpack_classic(&dir).unwrap());
+        let xml = fs::read_to_string(dir.join("AnimData.xml")).unwrap();
+        for sheet in sheets(&xml) {
+            let rows = load_anim(&dir, &roxmltree::Document::parse(&xml).unwrap(), &sheet).unwrap();
+            assert!(rows[0].frames.iter().all(|(f, _)| f.px.iter().any(|p| *p != 0)), "{sheet}");
+        }
+        assert!(FACES.iter().all(|mood| dir.join(format!("faces/{mood}.png")).is_file()) && face(&dir, "Normal").is_some());
+        assert_eq!(load_dir(&dir, 1).unwrap().looks.len(), 4);
+        fs::write(dir.join("xp"), "259").unwrap();
+        assert!(!unpack_classic(&dir).unwrap());
+        assert_eq!(fs::read_to_string(dir.join("xp")).unwrap(), "259");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Run with a SpriteCollab checkout after it gains new Pokémon:
     /// `SPRITES=<checkout>/sprite cargo test make_pictures -- --ignored --nocapture`

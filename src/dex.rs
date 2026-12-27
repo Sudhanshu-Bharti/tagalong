@@ -4,7 +4,7 @@
 use crate::{
     platform::{ACCENT, BACK, DIM, PANEL, TEXT, canvas, event, fill, new_font, pokeball_icon, wide, with_app, write},
     items, pokedex,
-    sprite::{self, Anim, Frame, PICTURES_ACROSS, THUMB},
+    sprite::{self, Anim, CLASSIC, Frame, PICTURES_ACROSS, THUMB},
     state,
     wild::{self, Species},
 };
@@ -124,8 +124,13 @@ fn passes(filter: &[usize; 4], id: u32, name: &str, species: Option<&Species>, o
 }
 
 impl Dex {
+    /// The Pokédex number, or 0 for someone's own creation.
+    fn number(&self, at: usize) -> u32 {
+        if self.all[at].1 == CLASSIC { 25 } else { self.all[at].0 }
+    }
+
     fn species(&self, at: usize) -> Option<&Species> {
-        self.species.get((self.all[at].0 as usize).checked_sub(1)?)
+        self.species.get((self.number(at) as usize).checked_sub(1)?)
     }
 
     /// How one looks that is not collected: a silhouette, unless there is nothing to collect.
@@ -855,7 +860,7 @@ unsafe fn draw_panel(dc: HDC, d: &mut Dex, pictures: &mut Vec<(usize, i32, i32)>
         y = r.bottom;
         (r.bottom <= panel.bottom).then_some(r)
     };
-    let (id, name) = d.all[d.shown].clone();
+    let (id, name) = (d.number(d.shown), d.all[d.shown].1.clone());
     let own = d.own.get(&name);
     let species = d.species(d.shown);
     let chip = |r: &RECT, i: usize, top: i32, kind: &str| unsafe {
@@ -874,6 +879,9 @@ unsafe fn draw_panel(dc: HDC, d: &mut Dex, pictures: &mut Vec<(usize, i32, i32)>
         }
         if let Some(species) = species && let Some(r) = part(24) {
             species.types.split('/').enumerate().for_each(|(i, t)| chip(&r, i, r.top + s(2), t));
+            if name == CLASSIC {
+                write(dc, "Special edition", r, s(12), FW_SEMIBOLD, ACCENT, DT_RIGHT);
+            }
         }
         if !sprite::creative() && let Some(r) = part(38) {
             let (one, two) = (RECT { bottom: r.top + s(20), ..r }, RECT { top: r.top + s(18), ..r });
@@ -995,7 +1003,7 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, focused: bool, w: i32,
         d.picture(*at, px, (w, h), (r.left + s(10), r.top + s(14)), zoom(dpi));
     }
     for (at, r) in &seen {
-        let (id, name) = &d.all[*at];
+        let (id, name) = (d.number(*at), &d.all[*at].1);
         let own = d.own.get(name);
         let line = |top, bottom| RECT { left: r.left + s(4), top: r.bottom - s(top), right: r.right - s(4), bottom: r.bottom - s(bottom) };
         let lit = own.is_some() || sprite::creative() && d.has_shape[*at];
@@ -1007,12 +1015,17 @@ unsafe fn draw_grid(dc: HDC, px: &mut [u32], d: &mut Dex, focused: bool, w: i32,
             None => "No sprite yet".to_owned(),
         };
         unsafe {
+            let corner = RECT { left: r.left, top: r.top + s(1), right: r.right - s(6), bottom: r.top + s(14) };
+            if name == CLASSIC {
+                write(dc, "Classic", corner, s(10), FW_SEMIBOLD, ACCENT, DT_RIGHT);
+            }
             if let Some(mega) = state::mega(name) {
-                let corner = RECT { left: r.left, top: r.top + s(1), right: r.right - s(6), bottom: r.top + s(14) };
                 let color = if own.is_some_and(|o| o.mega) { ACCENT } else { DIM };
                 write(dc, if mega.is_primal() { "Primal" } else { "Mega" }, corner, s(10), FW_SEMIBOLD, color, DT_RIGHT);
             }
-            write(dc, name, line(39, 23), s(12), if own.is_some() { FW_SEMIBOLD } else { FW_NORMAL }, if lit { TEXT } else { DIM }, DT_CENTER);
+            // The label says the rest, because the whole name does not fit.
+            let short = if name == CLASSIC { "Pikachu" } else { name };
+            write(dc, short, line(39, 23), s(12), if own.is_some() { FW_SEMIBOLD } else { FW_NORMAL }, if lit { TEXT } else { DIM }, DT_CENTER);
             write(dc, &below, line(23, 8), s(11), FW_NORMAL, if own.is_some_and(|o| o.shiny) || d.tracked.as_ref() == Some(name) { ACCENT } else { DIM }, DT_CENTER);
         }
     }

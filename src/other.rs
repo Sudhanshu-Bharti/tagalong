@@ -31,6 +31,7 @@ struct Live {
 }
 
 pub fn run(names: &[String]) {
+    crate::sprite::give_classic();
     let mut builder = EventLoop::builder();
     #[cfg(target_os = "macos")]
     {

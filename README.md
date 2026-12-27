@@ -10,6 +10,7 @@ Tiny Pokémon that walk along your Windows taskbar, battle wild ones and grow wi
 - **They find things**: evolution stones, better balls, berries and Rare Candies.
 - **They feel alive**: they nap, stretch, eat, trip and look at your mouse when it comes near.
 - **Or skip the game**: in creative mode, pick any Pokémon right away.
+- **A present for everyone**: Classic Pikachu, as round as in the first games.
 - **They stay out of the way**: no sounds, just a small message when one grows. They hide during full-screen
   apps, and four pets take about 1% of one processor core and 15 MB of memory.
 
@@ -44,6 +45,13 @@ fall over when you drop them.
 
 Hover over a pet to see its face. It changes with its mood: joyful after a win, dizzy after a loss,
 determined when a wild Pokémon is around.
+
+## Classic Pikachu
+
+![The round Classic Pikachu skips along the taskbar, winks, hops, eats, naps and dances](assets/classic.gif)
+
+Everyone gets this special edition without catching it. It is first in the Pokédex, in the game and in creative
+mode. It levels up and battles like Pikachu, but never evolves.
 
 ## Pokédex
 
@@ -207,7 +215,9 @@ This is an unofficial fan project, free and not for sale. It is not connected to
 Creatures or The Pokémon Company. Pokémon and its characters are their trademarks.
 
 - The code is under the [MIT licence](LICENSE).
-- The sprites are by the artists of [SpriteCollab](https://github.com/PMDCollab/SpriteCollab), under
+- Classic Pikachu is drawn by Game Freak: its moves are made from the sprites of Pokémon Crystal, Gold and Silver, and its
+  faces are from Pokémon Yellow. Neither licence here covers them.
+- The other sprites are by the artists of [SpriteCollab](https://github.com/PMDCollab/SpriteCollab), under
   CC BY-NC 4.0, so not for commercial use. They are downloaded when needed. Only the silhouettes and the
   pictures on this page, made from them, are in this repository, under the same licence. About 40 of the
   1025 Pokémon have no sprites there yet.

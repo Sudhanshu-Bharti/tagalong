@@ -155,6 +155,7 @@ pub fn run(names: &[String]) {
             return;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let present = sprite::give_classic();
         let eco = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -229,6 +230,9 @@ pub fn run(names: &[String]) {
         APP.set(Some(app));
 
         add_tray(host);
+        if present && !sprite::creative() {
+            balloon(host, "A present for you: Classic Pikachu, as round as in the first games! Bring it out from the Pok\u{e9}dex.");
+        }
         watch_taskbar();
         SetTimer(host, UPDATE_TIMER, FIRST_CHECK, None);
         if std::env::args().any(|a| a == OPEN_DEX) {

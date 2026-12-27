@@ -1,6 +1,6 @@
 //! Rules for wild Pokémon: who turns up, how a battle goes, and whether a ball holds. No OS calls.
 
-use crate::{brain::random, items, pokedex, state};
+use crate::{brain::random, items, pokedex, sprite, state};
 
 /// One line per Pokédex number: types, HP, attack, defence, special attack, special defence, speed,
 /// catch rate. From PokeAPI.
@@ -71,6 +71,7 @@ pub fn types() -> impl Iterator<Item = &'static str> {
 
 /// `None` for pets that are not Pokémon.
 pub fn species(name: &str) -> Option<Species> {
+    let name = if name == sprite::CLASSIC { "Pikachu" } else { name };
     let (id, _) = pokedex::lookup(name).filter(|p| p.1 == name)?;
     SPECIES.lines().nth(id as usize - 1).map(Species::parse)
 }
@@ -254,6 +255,7 @@ mod tests {
         assert_eq!((s.types, s.stats, s.catch_rate), ("Fire/Flying", [78, 84, 78, 109, 85, 100], 45));
         assert_eq!(s.weaknesses(), ["Rock", "Water", "Electric"]);
         assert!(species("My own pet").is_none());
+        assert_eq!(species(sprite::CLASSIC).unwrap().types, "Electric");
     }
 
     #[test]
